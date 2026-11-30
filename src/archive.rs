@@ -1,7 +1,7 @@
 //! Archive contents for the preview panel, listed with `bsdtar -tv` and arranged as a
 //! browsable tree.
 
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -77,7 +77,7 @@ impl Tree {
             if !is_dir && tree.nodes[node].size == 0 {
                 tree.nodes[node].size = size;
                 for &dir in &chain {
-                    tree.nodes[dir].size += size;
+                    tree.nodes[dir].size = tree.nodes[dir].size.saturating_add(size);
                 }
             }
         }
@@ -145,15 +145,54 @@ pub fn list(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Tree, String> {
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        use std::io::BufRead;
+        const MAX_LINE_BYTES: usize = 64 * 1024;
+        let mut reader = BufReader::new(stdout);
         let mut items = Vec::new();
         let mut full = false;
-        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let mut n = 0usize;
+            let mut eof = false;
+            loop {
+                match reader.fill_buf() {
+                    Ok([]) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(avail) => {
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            let take = pos.min(MAX_LINE_BYTES.saturating_sub(line.len()));
+                            line.extend_from_slice(&avail[..take]);
+                            reader.consume(pos + 1);
+                            n += pos + 1;
+                            break;
+                        }
+                        let len = avail.len();
+                        let take = len.min(MAX_LINE_BYTES.saturating_sub(line.len()));
+                        line.extend_from_slice(&avail[..take]);
+                        reader.consume(len);
+                        n += len;
+                    }
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            if n == 0 && eof {
+                break;
+            }
             if let Some(item) = parse_line(&String::from_utf8_lossy(&line)) {
                 if items.len() == MAX_ITEMS {
                     full = true;
                     break;
                 }
                 items.push(item);
+            }
+            if eof {
+                break;
             }
         }
         let _ = tx.send((items, full));
@@ -172,6 +211,7 @@ pub fn list(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Tree, String> {
                 if cancelled() {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = errors.join();
                     return Err("cancelled".into());
                 }
                 if !timed_out && start.elapsed() > LIST_TIMEOUT {
@@ -183,11 +223,14 @@ pub fn list(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Tree, String> {
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = errors.join();
                 return Err("bsdtar failed".into());
             }
         }
     };
-    let _ = child.kill();
+    if truncated || timed_out {
+        let _ = child.kill();
+    }
     let status = child.wait().ok();
     truncated |= timed_out;
     let errors = errors.join().unwrap_or_default();

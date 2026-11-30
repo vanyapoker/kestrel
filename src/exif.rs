@@ -190,16 +190,20 @@ impl<'a> Tiff<'a> {
     }
 
     fn ascii(&self, f: &Field) -> Option<String> {
-        if f.kind != 2 {
+        if f.kind != 2 || f.count == 0 {
             return None;
         }
-        let raw = self.data.get(f.at..f.at + f.count as usize)?;
+        let len = (f.count as usize).min(256);
+        let raw = self.data.get(f.at..f.at.checked_add(len)?)?;
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         let s = String::from_utf8_lossy(&raw[..end]).trim().to_string();
         (!s.is_empty()).then_some(s)
     }
 
     fn uint(&self, f: &Field) -> Option<u32> {
+        if f.count == 0 {
+            return None;
+        }
         match f.kind {
             3 => self.u16(f.at).map(u32::from),
             4 => self.u32(f.at),

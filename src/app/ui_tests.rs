@@ -2131,6 +2131,7 @@ fn csv_preview_scrolls_sideways_and_opens_links() {
             vec!["1".into(), url.into(), wide.clone()],
         ],
         widths: vec![1, url.len(), wide.len()],
+        numeric: vec![true, false, false],
         truncated: false,
     };
     let mut time = 0.0;
@@ -2657,7 +2658,10 @@ fn new_file_hotkey_opens_create_dialog() {
     d.frame(Vec::new());
     assert!(matches!(
         d.app.dialog,
-        Some(Dialog::Create { kind: NewKind::File, .. })
+        Some(Dialog::Create {
+            kind: NewKind::File,
+            ..
+        })
     ));
     fs::remove_dir_all(dir).unwrap();
 }
@@ -2753,6 +2757,7 @@ fn picker_app(dir: &Path, kind: crate::picker::Kind, name: &str) -> Driver {
         filter_index: 0,
         parent: String::new(),
         app: String::new(),
+        nul: false,
     };
     d.app.picker = Some(Picker {
         name: req.name.clone(),
@@ -4076,14 +4081,25 @@ fn navigation_hotkeys_work_without_toolbar_arrow_buttons() {
 
 fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
-        .args(["-c", "user.name=k", "-c", "user.email=k@k", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c",
+            "user.name=k",
+            "-c",
+            "user.email=k@k",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn right_click(d: &mut Driver, pos: Pos2) {
@@ -4144,7 +4160,12 @@ fn git_menu_initializes_repository() {
     d.frame(Vec::new());
     assert!(d.texts.iter().any(|(t, _)| t == "Clone repository here…"));
     d.click_text("Initialize git repository");
-    d.until("init", |_| dir.join(".git").is_dir());
+    d.until("init", |a| {
+        dir.join(".git/HEAD").is_file()
+            && a.toasts
+                .iter()
+                .any(|t| t.text.contains("Initialized git repository"))
+    });
     fs::remove_dir_all(dir).unwrap();
 }
 

@@ -13,13 +13,28 @@ key=org.freedesktop.impl.portal.FileChooser
 edit_preference() {
     local file="$1" mode="$2" tmp
     tmp="$(mktemp "${file}.XXXXXX")"
+    trap 'rm -f -- "$tmp"' RETURN
     awk -v mode="$mode" -v key="$key" '
         function add() { if (mode == "install" && !added) { print key "=kestrel"; added=1 } }
-        /^# kestrel previous: / { if (mode == "remove") { sub(/^# kestrel previous: /, ""); print } else print; next }
+        function is_key_line(line,    eq, lhs) {
+            eq = index(line, "=")
+            if (eq == 0) return 0
+            lhs = substr(line, 1, eq - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+            return lhs == key
+        }
+        /^# kestrel previous: / {
+            if (mode == "remove") { sub(/^# kestrel previous: /, ""); print }
+            else { prev_seen=1; print }
+            next
+        }
         /^[[:space:]]*\[/ { if (preferred) add(); preferred=($0 ~ /^[[:space:]]*\[preferred\][[:space:]]*$/); seen=seen || preferred }
-        preferred && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+        preferred && is_key_line($0) {
             if (mode == "install") {
-                if ($0 !~ "=[[:space:]]*kestrel[[:space:]]*$") print "# kestrel previous: " $0
+                if ($0 !~ "=[[:space:]]*kestrel[[:space:]]*$" && !prev_seen) {
+                    print "# kestrel previous: " $0
+                    prev_seen=1
+                }
                 add()
             } else if ($0 !~ "=[[:space:]]*kestrel[[:space:]]*$") print
             next
@@ -27,8 +42,7 @@ edit_preference() {
         { print }
         END { if (mode == "install" && !seen) print "\n[preferred]"; add() }
     ' "$file" > "$tmp"
-    cat "$tmp" > "$file"
-    rm -f "$tmp"
+    mv "$tmp" "$file"
 }
 
 # Firefox profile directories (those holding prefs.js) in every known install layout.
@@ -45,9 +59,9 @@ firefox_profiles() {
 strip_firefox_block() {
     local file="$1" tmp
     tmp="$(mktemp "${file}.XXXXXX")"
+    trap 'rm -f -- "$tmp"' RETURN
     awk '/^\/\/ kestrel begin$/ { skip=1; next } /^\/\/ kestrel end$/ { skip=0; next } !skip { print }' "$file" > "$tmp"
-    cat "$tmp" > "$file"
-    rm -f "$tmp"
+    mv "$tmp" "$file"
 }
 
 refresh() {
@@ -56,9 +70,11 @@ refresh() {
     busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || true
     # Restart only Kestrel's owned backend; avoid matching unrelated command lines.
     if command -v pgrep >/dev/null; then
+        local target_exe
+        target_exe="$(realpath -m "$bin/kestrel" 2>/dev/null || printf '%s' "$bin/kestrel")"
         while read -r pid; do
             exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
-            if [ "${exe% (deleted)}" = "$bin/kestrel" ]; then kill "$pid" 2>/dev/null || true; fi
+            if [ "${exe% (deleted)}" = "$target_exe" ]; then kill "$pid" 2>/dev/null || true; fi
         done < <(pgrep -f '^.*kestrel --portal$' || true)
     fi
     if ! systemctl --user try-restart xdg-desktop-portal.service 2>/dev/null; then
@@ -95,7 +111,7 @@ if [ "${1:-}" = --uninstall ]; then
     exit 0
 fi
 
-mkdir -p "$portal_dir" "$data/xdg-desktop-portal/portals" "$data/dbus-1/services" "$data/kestrel"
+mkdir -p "$bin" "$portal_dir" "$data/xdg-desktop-portal/portals" "$data/dbus-1/services" "$data/kestrel"
 cat > "$data/xdg-desktop-portal/portals/kestrel.portal" <<'EOP'
 [portal]
 DBusName=org.freedesktop.impl.portal.desktop.kestrel

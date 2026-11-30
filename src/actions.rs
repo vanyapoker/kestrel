@@ -72,11 +72,7 @@ pub const PLACEHOLDERS: &[(&str, &str)] = &[
 ];
 
 pub fn file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("kestrel/actions.conf"))
+    Some(crate::util::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("kestrel/actions.conf"))
 }
 
 /// The actions file, or an empty document when there is none yet.
@@ -101,13 +97,7 @@ pub fn runnable(doc: Document) -> Vec<CustomAction> {
 
 /// Writes the document over the actions file, creating its folder if needed.
 pub fn save(doc: &Document, path: &Path) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    // Write beside it, then rename, so a failed write never leaves half a file.
-    let tmp = path.with_extension("conf.tmp");
-    std::fs::write(&tmp, doc.to_text())
-        .and_then(|()| std::fs::rename(&tmp, path))
+    crate::session::save_bytes(path, doc.to_text().as_bytes())
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -267,23 +257,32 @@ impl CustomAction {
         let name = self.name.trim();
         if name.is_empty() {
             errors.push("Give the action a name".to_string());
-        } else if name.contains(['[', ']', '\n']) {
-            errors.push("The name can't contain [ or ]".to_string());
+        } else if name.contains(['[', ']', '\n', '\r']) {
+            errors.push("The name can't contain [, ], or line breaks".to_string());
         }
         if self.run.trim().is_empty() {
             errors.push("Add a command to run".to_string());
-        } else if self.run.contains('\n') {
+        } else if self.run.contains(['\n', '\r']) {
             errors.push("The command must fit on one line".to_string());
+        }
+        if self.patterns.contains(['\n', '\r']) {
+            errors.push("Patterns must fit on one line".to_string());
         }
         errors
     }
 
     /// Likely mistakes that still let the action run.
     pub fn warnings(&self) -> Vec<String> {
-        unknown_placeholders(&self.run)
+        let mut warnings: Vec<String> = unknown_placeholders(&self.run)
             .into_iter()
             .map(|p| format!("{p} isn't a placeholder, so it stays as written"))
-            .collect()
+            .collect();
+        for p in quoted_placeholders(&self.run) {
+            warnings.push(format!(
+                "{p} is already shell-quoted — remove the quotes around it to avoid shell injection"
+            ));
+        }
+        warnings
     }
 
     /// How the command runs, in words.
@@ -367,6 +366,33 @@ fn unknown_placeholders(run: &str) -> Vec<String> {
         }
     }
     unknown
+}
+
+/// Known `{key}` placeholders wrapped in single or double quotes.
+fn quoted_placeholders(run: &str) -> Vec<String> {
+    let mut quoted: Vec<String> = Vec::new();
+    let bytes = run.as_bytes();
+    for (start, _) in run.match_indices('{') {
+        if run[..start].ends_with('$') {
+            continue;
+        }
+        let Some(len) = run[start..].find('}') else {
+            continue;
+        };
+        let end = start + len + 1;
+        let key = &run[start..end];
+        if !PLACEHOLDERS.iter().any(|(p, _)| *p == key) {
+            continue;
+        }
+        let before = start.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+        let after = bytes.get(end).copied();
+        if (matches!(before, Some(b'\'' | b'"')) || matches!(after, Some(b'\'' | b'"')))
+            && !quoted.iter().any(|q| q == key)
+        {
+            quoted.push(key.to_string());
+        }
+    }
+    quoted
 }
 
 /// Fills `{key}` placeholders in one left-to-right pass, so text that comes from a
@@ -604,5 +630,22 @@ mod tests {
         );
         assert!(dir.join("c.seen").exists(), "later items still ran");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quoted_placeholders_warn_and_carriage_returns_error() {
+        let quoted = CustomAction {
+            name: "Bad".into(),
+            run: "echo '{file}' \"{dir}\"".into(),
+            ..Default::default()
+        };
+        assert_eq!(quoted.warnings().len(), 2);
+        let cr = CustomAction {
+            name: "A\rB".into(),
+            run: "echo\r1".into(),
+            patterns: "*.txt\n*.md".into(),
+            ..Default::default()
+        };
+        assert_eq!(cr.errors().len(), 3);
     }
 }

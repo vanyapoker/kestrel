@@ -69,11 +69,17 @@ fn cache_file(uri: &str) -> Option<PathBuf> {
 
 /// A thumbnail saved earlier for this file, if it is still current.
 pub fn load(path: &Path) -> Option<ColorImage> {
+    const MAX_CACHE_FILE: u64 = 4 * 1024 * 1024;
     let uri = uri(path);
-    let bytes = fs::read(cache_file(&uri)?).ok()?;
+    let cache_path = cache_file(&uri)?;
+    if fs::metadata(&cache_path).ok()?.len() > MAX_CACHE_FILE {
+        return None;
+    }
+    let bytes = fs::read(&cache_path).ok()?;
     let mtime = mtime_secs(&fs::metadata(path).ok()?);
-    let decoder = png::Decoder::new(Cursor::new(&bytes));
-    let reader = decoder.read_info().ok()?;
+    let mut decoder = png::Decoder::new(Cursor::new(&bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
     let text = &reader.info().uncompressed_latin1_text;
     let field = |key: &str| {
         text.iter()
@@ -86,21 +92,46 @@ pub fn load(path: &Path) -> Option<ColorImage> {
     {
         return None;
     }
-    let img = image::load_from_memory(&bytes).ok()?;
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let size = [info.width as usize, info.height as usize];
+    match info.color_type {
+        png::ColorType::Rgba => Some(ColorImage::from_rgba_unmultiplied(size, data)),
+        png::ColorType::Rgb => Some(ColorImage::from_rgb(size, data)),
+        png::ColorType::Grayscale => {
+            let mut rgba = Vec::with_capacity(data.len() * 4);
+            for &g in data {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+            Some(ColorImage::from_rgba_unmultiplied(size, &rgba))
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut rgba = Vec::with_capacity(data.len() * 2);
+            for &[g, a] in data.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[g, g, g, a]);
+            }
+            Some(ColorImage::from_rgba_unmultiplied(size, &rgba))
+        }
+        png::ColorType::Indexed => None,
+    }
 }
 
 /// Saves a thumbnail; failures are ignored since the cache is only an optimization.
+#[cfg(test)]
 pub fn store(path: &Path, image: &ColorImage) {
-    let _ = try_store(path, image);
+    let Ok(meta) = fs::metadata(path) else { return };
+    store_with_mtime(path, mtime_secs(&meta), image);
 }
 
-fn try_store(path: &Path, image: &ColorImage) -> Option<()> {
+/// Saves a thumbnail tagged with a pre-captured `mtime` so concurrent edits don't poison the cache.
+pub fn store_with_mtime(path: &Path, mtime: i64, image: &ColorImage) {
+    let _ = try_store(path, mtime, image);
+}
+
+fn try_store(path: &Path, mtime: i64, image: &ColorImage) -> Option<()> {
     let uri = uri(path);
     let target = cache_file(&uri)?;
-    let mtime = mtime_secs(&fs::metadata(path).ok()?);
     let dir = target.parent()?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -139,12 +170,13 @@ fn try_store(path: &Path, image: &ColorImage) -> Option<()> {
     ));
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .ok()?;
-    if file.write_all(&png_bytes).is_err() || fs::rename(&tmp, &target).is_err() {
+    let write_res = file.write_all(&png_bytes);
+    drop(file);
+    if write_res.is_err() || fs::rename(&tmp, &target).is_err() {
         let _ = fs::remove_file(&tmp);
         return None;
     }
@@ -158,6 +190,9 @@ pub fn prune() {
     let mut files: Vec<_> = rd
         .flatten()
         .filter_map(|e| {
+            if e.file_name().to_string_lossy().starts_with(".tmp-") {
+                return None;
+            }
             let m = e.metadata().ok()?;
             m.is_file()
                 .then(|| (m.modified().unwrap_or(UNIX_EPOCH), m.len(), e.path()))
@@ -189,9 +224,18 @@ fn md5(data: &[u8]) -> [u8; 16] {
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
         15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
-    let k: Vec<u32> = (0..64)
-        .map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32)
-        .collect();
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
     let mut state: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
     let mut msg = data.to_vec();
     msg.push(0x80);
@@ -199,11 +243,11 @@ fn md5(data: &[u8]) -> [u8; 16] {
         msg.push(0);
     }
     msg.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
-    for chunk in msg.chunks(64) {
-        let m: Vec<u32> = chunk
-            .chunks(4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-            .collect();
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (slot, &w) in m.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_le_bytes(w);
+        }
         let [mut a, mut b, mut c, mut d] = state;
         for i in 0..64 {
             let (f, g) = match i / 16 {
@@ -214,7 +258,7 @@ fn md5(data: &[u8]) -> [u8; 16] {
             };
             let rotated = a
                 .wrapping_add(f)
-                .wrapping_add(k[i])
+                .wrapping_add(K[i])
                 .wrapping_add(m[g])
                 .rotate_left(S[i]);
             (a, d, c) = (d, c, b);

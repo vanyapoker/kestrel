@@ -54,11 +54,11 @@ pub struct Rendered {
 pub fn render(path: &Path, renderer: Renderer, max: u32) -> Result<Rendered, String> {
     match renderer {
         Renderer::Raster => render_raster(path, max),
-        Renderer::Heif => crate::heif::Images::open(path)?.render(0, max),
+        Renderer::Heif => crate::heif::Images::render_first(path, max),
         Renderer::Svg => {
             let png = run_tool(
                 Command::new("rsvg-convert")
-                    .args(["-a", "-w", &max.to_string(), "-h", &max.to_string()])
+                    .args(["-a", "-w", &max.to_string(), "-h", &max.to_string(), "--"])
                     .arg(path),
             )?;
             decode_png(&png, None)
@@ -66,63 +66,96 @@ pub fn render(path: &Path, renderer: Renderer, max: u32) -> Result<Rendered, Str
         Renderer::Pdf => {
             let png = run_tool(
                 Command::new("pdftoppm")
-                    .args(["-png", "-f", "1", "-l", "1", "-scale-to", &max.to_string()])
+                    .args([
+                        "-png",
+                        "-f",
+                        "1",
+                        "-l",
+                        "1",
+                        "-scale-to",
+                        &max.to_string(),
+                        "--",
+                    ])
                     .arg(path),
             )?;
             decode_png(&png, None)
         }
         Renderer::Video => {
-            // Grab a frame ~10% in (capped at 30s) to skip black intros.
             let info = media_info(path);
-            let dur = info
-                .iter()
-                .find(|(k, _)| k == "duration")
-                .and_then(|(_, v)| v.parse::<f64>().ok());
-            let at = dur.map(|d| (d * 0.1).min(30.0)).unwrap_or(0.0);
-            let scale = format!("scale='min({max},iw)':-2");
-            let frame = |t: f64| {
-                run_tool(
-                    Command::new("ffmpeg")
-                        .args(["-v", "error", "-ss", &format!("{t:.2}"), "-i"])
-                        .arg(path)
-                        .args([
-                            "-frames:v",
-                            "1",
-                            "-vf",
-                            &scale,
-                            "-f",
-                            "image2pipe",
-                            "-c:v",
-                            "png",
-                            "-",
-                        ]),
-                )
-            };
-            let png = frame(at).or_else(|_| frame(0.0))?;
-            let w = info
-                .iter()
-                .find(|(k, _)| k == "width")
-                .and_then(|(_, v)| v.parse().ok());
-            let h = info
-                .iter()
-                .find(|(k, _)| k == "height")
-                .and_then(|(_, v)| v.parse().ok());
-            decode_png(&png, w.zip(h))
+            render_video_with_info(path, &info, max)
         }
     }
 }
 
+pub fn render_video_with_info(
+    path: &Path,
+    info: &[(String, String)],
+    max: u32,
+) -> Result<Rendered, String> {
+    // Grab a frame ~10% in (capped at 30s) to skip black intros.
+    let dur = info
+        .iter()
+        .find(|(k, _)| k == "duration")
+        .and_then(|(_, v)| v.parse::<f64>().ok());
+    let at = dur.map(|d| (d * 0.1).min(30.0)).unwrap_or(0.0);
+    let scale =
+        format!("scale='min({max},iw)':'min({max},ih)':force_original_aspect_ratio=decrease");
+    let frame = |t: f64| {
+        run_tool(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-ss",
+                    &format!("{t:.2}"),
+                    "-i",
+                ])
+                .arg(path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &scale,
+                    "-f",
+                    "image2pipe",
+                    "-c:v",
+                    "png",
+                    "-",
+                ]),
+        )
+    };
+    let png = match frame(at) {
+        Ok(png) => png,
+        Err(e) if e == "cancelled" || e == "Timed out" || at == 0.0 => return Err(e),
+        Err(_) => frame(0.0)?,
+    };
+    let w = info
+        .iter()
+        .find(|(k, _)| k == "width")
+        .and_then(|(_, v)| v.parse().ok());
+    let h = info
+        .iter()
+        .find(|(k, _)| k == "height")
+        .and_then(|(_, v)| v.parse().ok());
+    decode_png(&png, w.zip(h))
+}
+
 /// Grid thumbnail, reusing the shared disk cache for the renderers that are slow.
 fn render_cached(path: &Path, renderer: Renderer) -> Option<ColorImage> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok();
     // Small images decode about as fast as a cache file loads; camera photos don't.
-    let slow = renderer != Renderer::Raster
-        || std::fs::metadata(path).is_ok_and(|m| m.len() >= CACHE_MIN_IMAGE);
+    let slow =
+        renderer != Renderer::Raster || meta.as_ref().is_some_and(|m| m.len() >= CACHE_MIN_IMAGE);
     if !slow {
         return render(path, renderer, THUMB_SIZE).ok().map(|r| r.image);
     }
     if let Some(image) = crate::thumb_cache::load(path) {
         return Some(image);
     }
+    let mtime = meta.as_ref().map(|m| m.mtime());
     let image = if renderer == Renderer::Heif {
         crate::heif::Images::thumbnail(path, THUMB_SIZE)
             .or_else(|| render(path, renderer, THUMB_SIZE).ok().map(|r| r.image))?
@@ -130,7 +163,9 @@ fn render_cached(path: &Path, renderer: Renderer) -> Option<ColorImage> {
         render(path, renderer, THUMB_SIZE).ok()?.image
     };
     // A cancelled render fails above, so only complete thumbnails reach the disk.
-    crate::thumb_cache::store(path, &image);
+    if let Some(mtime) = mtime {
+        crate::thumb_cache::store_with_mtime(path, mtime, &image);
+    }
     Some(image)
 }
 
@@ -138,15 +173,20 @@ pub(crate) fn render_raster(path: &Path, max: u32) -> Result<Rendered, String> {
     if is_cancelled() {
         return Err("cancelled".into());
     }
-    if std::fs::metadata(path)
-        .map(|m| m.len() > MAX_IMAGE_FILE)
-        .unwrap_or(false)
-    {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Not a regular file".into());
+    }
+    if meta.len() > MAX_IMAGE_FILE {
         return Err("Image too large to preview".into());
     }
     use image::ImageDecoder as _;
-    let mut decoder = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
+    let mut decoder = image::ImageReader::new(std::io::BufReader::new(file))
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .into_decoder()
@@ -202,10 +242,13 @@ pub fn media_info(path: &Path) -> Vec<(String, String)> {
             .args([
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-show_entries",
                 "stream=codec_type,codec_name,width,height,sample_rate,channels:format=duration,bit_rate:format_tags=title,artist,album",
                 "-of",
                 "default=nw=1",
+                "-i",
             ])
             .arg(path),
     )
@@ -219,7 +262,7 @@ pub fn media_info(path: &Path) -> Vec<(String, String)> {
 }
 
 pub fn pdf_pages(path: &Path) -> Option<u32> {
-    let out = run_tool(Command::new("pdfinfo").arg(path)).ok()?;
+    let out = run_tool(Command::new("pdfinfo").arg("--").arg(path)).ok()?;
     String::from_utf8_lossy(&out)
         .lines()
         .find_map(|l| l.strip_prefix("Pages:").and_then(|v| v.trim().parse().ok()))
@@ -243,34 +286,63 @@ fn run_tool(cmd: &mut Command) -> Result<Vec<u8>, String> {
     run_tool_for(cmd, TOOL_TIMEOUT)
 }
 
-/// `run_tool` with a custom time limit.
+/// `run_tool` with a custom time limit and bounded stdout capture.
 pub fn run_tool_for(cmd: &mut Command, timeout: Duration) -> Result<Vec<u8>, String> {
+    const MAX_TOOL_STDOUT: usize = 32 * 1024 * 1024;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let too_large = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let too_large_flag = too_large.clone();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let mut limited = stdout.take((MAX_TOOL_STDOUT + 1) as u64);
+        let _ = limited.read_to_end(&mut buf);
+        if buf.len() > MAX_TOOL_STDOUT {
+            too_large_flag.store(true, std::sync::atomic::Ordering::Release);
+            buf.clear();
+        }
         buf
     });
     let start = Instant::now();
-    loop {
+    let status = loop {
+        if too_large.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err("Output too large".into());
+        }
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() > timeout || is_cancelled() => {
+            Ok(Some(status)) => break status,
+            Ok(None) if is_cancelled() => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("cancelled".into());
+            }
+            Ok(None) if start.elapsed() > timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("Timed out".into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
         }
-    }
+    };
     let buf = reader.join().unwrap_or_default();
+    if too_large.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Output too large".into());
+    }
+    if !status.success() {
+        return Err("Tool failed".into());
+    }
     if buf.is_empty() {
         Err("No output".into())
     } else {
@@ -400,6 +472,8 @@ struct ResultMsg {
 struct Queue {
     stack: Mutex<Vec<Request>>,
     ready: Condvar,
+    shutdown: std::sync::atomic::AtomicBool,
+    cancel_gen: std::sync::atomic::AtomicU64,
 }
 
 pub struct Thumbs {
@@ -412,11 +486,25 @@ pub struct Thumbs {
     frame: u64,
 }
 
+impl Drop for Thumbs {
+    fn drop(&mut self) {
+        self.queue
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.queue
+            .cancel_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.queue.ready.notify_all();
+    }
+}
+
 impl Thumbs {
     pub fn new(ctx: egui::Context) -> Self {
         let queue = Arc::new(Queue {
             stack: Mutex::new(Vec::new()),
             ready: Condvar::new(),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            cancel_gen: std::sync::atomic::AtomicU64::new(0),
         });
         let (tx, rx) = channel();
         std::thread::spawn(crate::thumb_cache::prune);
@@ -427,15 +515,28 @@ impl Thumbs {
                 .name(format!("thumb-{i}"))
                 .spawn(move || {
                     loop {
-                        let request = {
-                            let mut stack = queue.stack.lock().expect("lock poisoned");
+                        let (request, job_gen) = {
+                            let mut stack = queue.stack.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                if let Some(job) = stack.pop() {
-                                    break job;
+                                if queue.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                                    return;
                                 }
-                                stack = queue.ready.wait(stack).expect("lock poisoned");
+                                if let Some(job) = stack.pop() {
+                                    let g =
+                                        queue.cancel_gen.load(std::sync::atomic::Ordering::Acquire);
+                                    break (job, g);
+                                }
+                                stack = queue.ready.wait(stack).unwrap_or_else(|e| e.into_inner());
                             }
                         };
+                        let q_cancel = queue.clone();
+                        set_cancel(Box::new(move || {
+                            q_cancel.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                                || q_cancel
+                                    .cancel_gen
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    != job_gen
+                        }));
                         let payload = match request.kind {
                             Kind::Image(renderer) => {
                                 render_cached(&request.path, renderer).map(Payload::Image)
@@ -525,7 +626,14 @@ impl Thumbs {
 
     /// Cancel queued and in-flight requests; late results cannot refill the cache.
     pub fn cancel_pending(&mut self) {
-        self.queue.stack.lock().expect("lock poisoned").clear();
+        self.queue
+            .cancel_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.queue
+            .stack
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.cache.retain(|_, c| !matches!(c.value, Thumb::Pending));
         self.order.retain(|p| self.cache.contains_key(p));
     }
@@ -556,44 +664,50 @@ impl Thumbs {
             .retain(|r| !paths.contains(&r.path));
     }
 
-    fn accept(&mut self, ctx: &egui::Context, msg: ResultMsg) {
+    fn accept(&mut self, ctx: &egui::Context, msg: ResultMsg) -> bool {
         let request = msg.request;
         let Some(cached) = self.cache.get_mut(&request.path) else {
-            return;
+            return false;
         };
         if cached.request != request.id || cached.kind != request.kind {
-            return;
+            return false;
         }
         if matches!(request.kind, Kind::Text(g) if g != crate::theme::generation()) {
-            return;
+            return false;
         }
+        let mut uploaded = false;
         cached.value = match msg.payload {
-            Some(Payload::Image(img)) => Thumb::Ready(ctx.load_texture(
-                format!("thumb:{}", request.path.display()),
-                img,
-                egui::TextureOptions::LINEAR,
-            )),
+            Some(Payload::Image(img)) => {
+                uploaded = true;
+                Thumb::Ready(ctx.load_texture(
+                    format!("thumb:{}", request.path.display()),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ))
+            }
             Some(Payload::Text(job)) => Thumb::Text(Arc::new(job)),
             Some(Payload::Peek(items)) => Thumb::Peek(Arc::new(items)),
             None => Thumb::Failed,
         };
+        uploaded
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         // Uploads are capped per frame so a burst of results cannot stall one frame.
         const MAX_UPLOADS_PER_FRAME: usize = 16;
-        let mut accepted = 0;
-        while accepted < MAX_UPLOADS_PER_FRAME {
+        let mut uploads = 0;
+        while uploads < MAX_UPLOADS_PER_FRAME {
             let Ok(msg) = self.rx.try_recv() else { break };
-            self.accept(ctx, msg);
-            accepted += 1;
+            if self.accept(ctx, msg) {
+                uploads += 1;
+            }
         }
-        if accepted == MAX_UPLOADS_PER_FRAME {
+        if uploads == MAX_UPLOADS_PER_FRAME {
             ctx.request_repaint();
         }
         // Evict oldest entries that weren't requested this frame, including pending work.
         let mut guard = self.order.len();
-        let mut evicted = false;
+        let mut evicted = HashSet::new();
         while self.cache.len() > CACHE_CAP && guard > 0 {
             guard -= 1;
             let Some(p) = self.order.pop_front() else {
@@ -607,15 +721,15 @@ impl Thumbs {
                 self.order.push_back(p);
             } else {
                 self.cache.remove(&p);
-                self.queue
-                    .stack
-                    .lock()
-                    .expect("lock poisoned")
-                    .retain(|r| r.path != p);
-                evicted = true;
+                evicted.insert(p);
             }
         }
-        if evicted {
+        if !evicted.is_empty() {
+            self.queue
+                .stack
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|r| !evicted.contains(&r.path));
             self.order.retain(|p| self.cache.contains_key(p));
         }
         self.frame += 1;
@@ -803,6 +917,8 @@ mod tests {
             queue: Arc::new(Queue {
                 stack: Mutex::new(Vec::new()),
                 ready: Condvar::new(),
+                shutdown: std::sync::atomic::AtomicBool::new(false),
+                cancel_gen: std::sync::atomic::AtomicU64::new(0),
             }),
             rx,
             next_request: 0,

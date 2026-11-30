@@ -183,6 +183,8 @@ pub struct Table {
     pub rows: Vec<Vec<String>>,
     /// Widest cell per column, in chars.
     pub widths: Vec<usize>,
+    /// Columns whose first data rows are all numeric (right-aligned).
+    pub numeric: Vec<bool>,
     pub truncated: bool,
 }
 
@@ -539,6 +541,8 @@ impl Preview {
                         req.id,
                         worker_generation.clone(),
                     );
+                    let is_detail = detail.is_some();
+                    let is_heif_frame = heif.is_some();
                     // Abandoned loads keep running until they notice cancellation; cap them
                     // so rapid selection changes cannot pile up decoders.
                     while running.load(Ordering::Acquire) >= MAX_LOADS && !cancelled() {
@@ -548,17 +552,27 @@ impl Preview {
                         continue;
                     }
                     running.fetch_add(1, Ordering::AcqRel);
+                    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let release_slot =
+                        |counter: &AtomicUsize, flag: &std::sync::atomic::AtomicBool| {
+                            if !flag.swap(true, Ordering::AcqRel) {
+                                counter.fetch_sub(1, Ordering::Release);
+                            }
+                        };
                     let release = running.clone();
+                    let release_flag = released.clone();
                     let spawned = std::thread::Builder::new()
                         .name("preview-load".into())
                         .spawn(move || {
-                            struct Release(Arc<AtomicUsize>);
+                            struct Release(Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>);
                             impl Drop for Release {
                                 fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::Release);
+                                    if !self.1.swap(true, Ordering::AcqRel) {
+                                        self.0.fetch_sub(1, Ordering::Release);
+                                    }
                                 }
                             }
-                            let _release = Release(release);
+                            let _release = Release(release, release_flag);
                             let for_tools = generation.clone();
                             thumbs::set_cancel(Box::new(move || {
                                 for_tools.load(Ordering::Relaxed) != id
@@ -583,8 +597,17 @@ impl Preview {
                             let _ = done_tx.send(payload);
                         });
                     if spawned.is_err() {
-                        running.fetch_sub(1, Ordering::Release);
+                        release_slot(&running, &released);
                     }
+                    let timeout_payload = || {
+                        if is_detail {
+                            Payload::DetailFailed
+                        } else if is_heif_frame {
+                            Payload::HeifFrameFailed("Preview timed out".into())
+                        } else {
+                            Payload::Error("Preview timed out".into())
+                        }
+                    };
                     let started = Instant::now();
                     let payload = loop {
                         if spawned.is_err() {
@@ -598,7 +621,10 @@ impl Preview {
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                                 if started.elapsed() > LOAD_TIMEOUT =>
                             {
-                                break Some(Payload::Error("Preview timed out".into()));
+                                // Release the slot so a wedged uninterruptible I/O thread
+                                // cannot permanently deadlock future previews.
+                                release_slot(&running, &released);
+                                break Some(timeout_payload());
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -640,6 +666,7 @@ impl Preview {
             self.next_id = self.generation.load(Ordering::Relaxed);
             self.path = None;
             self.reloading = None;
+            self.state = State::Loading;
             return;
         };
         if self.path.as_deref() == Some(path) {
@@ -856,16 +883,21 @@ fn load_cancellable(path: &Path, is_dir: bool, cancelled: &dyn Fn() -> bool) -> 
             };
         }
         let mut info = Info::new();
-        match renderer {
-            Renderer::Video => info = media_rows(path),
+        let rendered = match renderer {
+            Renderer::Video => {
+                let raw = thumbs::media_info(path);
+                info = media_rows_from(&raw);
+                thumbs::render_video_with_info(path, &raw, MAX_IMAGE_SIDE)
+            }
             Renderer::Pdf => {
                 if let Some(n) = thumbs::pdf_pages(path) {
                     info.push(("Pages".into(), n.to_string()));
                 }
+                thumbs::render(path, renderer, MAX_IMAGE_SIDE)
             }
-            _ => {}
-        }
-        return match thumbs::render(path, renderer, MAX_IMAGE_SIDE) {
+            _ => thumbs::render(path, renderer, MAX_IMAGE_SIDE),
+        };
+        return match rendered {
             Ok(r) => {
                 if let (Some((w, h)), true) = (r.dims, renderer == Renderer::Raster) {
                     info.insert(0, ("Dimensions".into(), format!("{w} × {h}")));
@@ -929,7 +961,10 @@ fn open_regular(path: &Path) -> Result<std::fs::File, String> {
 
 /// Human-friendly rows from ffprobe output.
 fn media_rows(path: &Path) -> Info {
-    let raw = thumbs::media_info(path);
+    media_rows_from(&thumbs::media_info(path))
+}
+
+fn media_rows_from(raw: &[(String, String)]) -> Info {
     let get = |k: &str| raw.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
     let mut info = Info::new();
     if let (Some(w), Some(h)) = (get("width"), get("height")) {
@@ -1033,19 +1068,20 @@ fn load_text(path: &Path) -> Payload {
 
 fn load_text_cancellable(path: &Path, cancelled: &dyn Fn() -> bool) -> Payload {
     let mut buf = Vec::new();
-    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    match open_regular(path) {
+    let file_len = match open_regular(path) {
         Ok(f) => {
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
             if let Err(e) = f.take(MAX_TEXT_BYTES as u64).read_to_end(&mut buf) {
                 return Payload::Error(e.to_string());
             }
+            len
         }
         Err(e) => return Payload::Error(e.to_string()),
-    }
+    };
     if buf[..buf.len().min(8192)].contains(&0) {
         return Payload::Binary(Info::new());
     }
-    let mut truncated = file_len as usize > buf.len();
+    let mut truncated = file_len > buf.len() as u64;
     let raw = String::from_utf8_lossy(&buf);
     let formatted = if !truncated
         && path
@@ -1193,13 +1229,10 @@ fn highlight_bounded(
 
 /// Parses a CSV/TSV file, or `None` to fall back to the plain-text preview.
 fn load_table(path: &Path, tsv: bool) -> Option<Payload> {
-    let file_len = std::fs::metadata(path).ok()?.len();
+    let f = open_regular(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
     let mut buf = Vec::new();
-    open_regular(path)
-        .ok()?
-        .take(MAX_TEXT_BYTES as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
+    f.take(MAX_TEXT_BYTES as u64).read_to_end(&mut buf).ok()?;
     if buf[..buf.len().min(8192)].contains(&0) {
         return None;
     }
@@ -1209,16 +1242,31 @@ fn load_table(path: &Path, tsv: bool) -> Option<Payload> {
     if rows.is_empty() {
         return None;
     }
-    let mut widths = vec![0; rows.iter().map(Vec::len).max().unwrap_or(0)];
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut widths = vec![0; cols];
     for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.chars().count());
         }
     }
-    let truncated = !complete || file_len as usize > buf.len();
+    let numeric: Vec<bool> = (0..cols)
+        .map(|c| {
+            let mut cells = rows
+                .iter()
+                .skip(1)
+                .take(50)
+                .filter_map(|r| r.get(c))
+                .filter(|t| !t.is_empty())
+                .peekable();
+            cells.peek().is_some()
+                && cells.all(|t| t.trim().replace(',', "").parse::<f64>().is_ok())
+        })
+        .collect();
+    let truncated = !complete || file_len > buf.len() as u64;
     Some(Payload::Table(Table {
         rows,
         widths,
+        numeric,
         truncated,
     }))
 }
@@ -1244,13 +1292,19 @@ fn sniff_delimiter(text: &str) -> char {
 /// RFC 4180-style parsing: quoted fields may hold separators, `""` and newlines.
 /// Returns the rows and whether the whole text was consumed.
 fn parse_table(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
+    const MAX_TABLE_COLS: usize = 256;
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut cell = String::new();
     let mut chars = text.chars().peekable();
     let mut quoted = false;
-    let push = |cell: &mut String, row: &mut Vec<String>| {
+    let mut complete = true;
+    let mut push = |cell: &mut String, row: &mut Vec<String>| {
         let mut c = std::mem::take(cell);
+        if row.len() >= MAX_TABLE_COLS {
+            complete = false;
+            return;
+        }
         if c.chars().count() > MAX_CELL_CHARS {
             c = c.chars().take(MAX_CELL_CHARS).collect::<String>() + "…";
         }
@@ -1276,7 +1330,7 @@ fn parse_table(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
             push(&mut cell, &mut row);
             rows.push(std::mem::take(&mut row));
             if rows.len() >= MAX_TABLE_ROWS {
-                return (rows, chars.peek().is_none());
+                return (rows, complete && chars.peek().is_none());
             }
         } else if c != '\r' {
             cell.push(if c == '\t' { ' ' } else { c });
@@ -1286,7 +1340,7 @@ fn parse_table(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
         push(&mut cell, &mut row);
         rows.push(row);
     }
-    (rows, true)
+    (rows, complete)
 }
 
 /// A highlighting theme in the current palette's colors, rebuilt when the palette changes.

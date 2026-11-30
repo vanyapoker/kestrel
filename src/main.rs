@@ -31,7 +31,8 @@ use eframe::egui;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    match std::env::args().nth(1).as_deref() {
+    let args_os: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    match args_os.get(1).and_then(|s| s.to_str()) {
         Some("--version" | "-V") => {
             println!("kestrel {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -51,11 +52,10 @@ fn main() -> eframe::Result {
         }
         _ => {}
     }
-    let args: Vec<String> = std::env::args().collect();
-    let picker = picker::parse_args(&args);
+    let picker = picker::parse_args_os(&args_os);
     // With a folder argument, open just that folder; otherwise restore the last session.
-    let start = std::env::args_os()
-        .nth(1)
+    let start = args_os
+        .get(1)
         .filter(|_| picker.is_none())
         .map(PathBuf::from)
         .and_then(|p| p.canonicalize().ok())

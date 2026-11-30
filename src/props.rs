@@ -46,14 +46,27 @@ fn lookup(mut call: impl FnMut(*mut libc::c_char, usize) -> libc::c_int) -> Opti
 
 /// The user name for `uid` from the system databases (passwd, homed, LDAP…), else the number.
 fn user_name(uid: u32) -> String {
-    let mut pwd: libc::passwd = unsafe_zeroed();
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&uid)
+        .cloned()
+    {
+        return cached;
+    }
+    // SAFETY: `libc::passwd` is a plain C struct; all-zero bytes is a valid initial state.
+    let mut pwd: libc::passwd = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
     let mut result: *mut libc::passwd = std::ptr::null_mut();
     let mut name = None;
     lookup(|buf, len| {
         // SAFETY: `pwd`, `buf` and `result` are valid for the call; `buf` holds `len` bytes.
         let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf, len, &mut result) };
-        if rc == 0 && !result.is_null() {
-            // SAFETY: on success `pw_name` is a NUL-terminated string inside `buf`.
+        if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
+            // SAFETY: on success `pw_name` is a non-null NUL-terminated string inside `buf`.
             name = Some(
                 unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
                     .to_string_lossy()
@@ -62,18 +75,36 @@ fn user_name(uid: u32) -> String {
         }
         rc
     });
-    name.unwrap_or_else(|| uid.to_string())
+    let resolved = name.unwrap_or_else(|| uid.to_string());
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() < 4096 {
+        map.insert(uid, resolved.clone());
+    }
+    resolved
 }
 
 fn group_name(gid: u32) -> String {
-    let mut grp: libc::group = unsafe_zeroed();
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&gid)
+        .cloned()
+    {
+        return cached;
+    }
+    // SAFETY: `libc::group` is a plain C struct; all-zero bytes is a valid initial state.
+    let mut grp: libc::group = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
     let mut result: *mut libc::group = std::ptr::null_mut();
     let mut name = None;
     lookup(|buf, len| {
         // SAFETY: `grp`, `buf` and `result` are valid for the call; `buf` holds `len` bytes.
         let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf, len, &mut result) };
-        if rc == 0 && !result.is_null() {
-            // SAFETY: on success `gr_name` is a NUL-terminated string inside `buf`.
+        if rc == 0 && !result.is_null() && !grp.gr_name.is_null() {
+            // SAFETY: on success `gr_name` is a non-null NUL-terminated string inside `buf`.
             name = Some(
                 unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }
                     .to_string_lossy()
@@ -82,14 +113,12 @@ fn group_name(gid: u32) -> String {
         }
         rc
     });
-    name.unwrap_or_else(|| gid.to_string())
-}
-
-/// A zeroed libc record, to be filled in by a lookup call.
-fn unsafe_zeroed<T>() -> T {
-    // SAFETY: only used for the plain-old-data `passwd` and `group` structs, for which
-    // all-zero bytes (null pointers, zero ids) is a valid value.
-    unsafe { std::mem::zeroed() }
+    let resolved = name.unwrap_or_else(|| gid.to_string());
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() < 4096 {
+        map.insert(gid, resolved.clone());
+    }
+    resolved
 }
 
 fn user_id(name: &str) -> Option<u32> {
@@ -97,7 +126,8 @@ fn user_id(name: &str) -> Option<u32> {
         return Some(id);
     }
     let cname = std::ffi::CString::new(name).ok()?;
-    let mut pwd: libc::passwd = unsafe_zeroed();
+    // SAFETY: `libc::passwd` is a plain C struct; all-zero bytes is a valid initial state.
+    let mut pwd: libc::passwd = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
     let mut result: *mut libc::passwd = std::ptr::null_mut();
     let mut found = None;
     lookup(|buf, len| {
@@ -116,7 +146,8 @@ fn group_id(name: &str) -> Option<u32> {
         return Some(id);
     }
     let cname = std::ffi::CString::new(name).ok()?;
-    let mut grp: libc::group = unsafe_zeroed();
+    // SAFETY: `libc::group` is a plain C struct; all-zero bytes is a valid initial state.
+    let mut grp: libc::group = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
     let mut result: *mut libc::group = std::ptr::null_mut();
     let mut found = None;
     lookup(|buf, len| {
@@ -166,44 +197,61 @@ pub fn apply(path: &Path, change: &Change) -> Vec<String> {
 }
 
 fn apply_one(
-    path: &Path,
+    root: &Path,
     change: &Change,
     uid: Option<u32>,
     gid: Option<u32>,
     top: bool,
     errors: &mut Vec<String>,
 ) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if meta.is_symlink() && !top {
-        return;
-    }
-    let is_dir = fs::metadata(path).is_ok_and(|m| m.is_dir());
-    let mut report = |what: &str, r: io::Result<()>| {
-        if let Err(e) = r {
-            errors.push(format!("{what} {}: {e}", path.display()));
+    let mut stack = vec![(root.to_path_buf(), top)];
+    while let Some((path, is_top)) = stack.pop() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        if meta.is_symlink() && !is_top {
+            continue;
         }
-    };
-    if let Some(mode) = change.mode {
-        let current = fs::metadata(path).map(|m| m.mode()).unwrap_or(0);
-        report(
-            "chmod",
-            fs::set_permissions(
-                path,
-                fs::Permissions::from_mode(mode_for(mode, current, is_dir, top)),
-            ),
-        );
-    }
-    if uid.is_some() || gid.is_some() {
-        report("chown", std::os::unix::fs::chown(path, uid, gid));
-    }
-    if change.recursive
-        && is_dir
-        && let Ok(rd) = fs::read_dir(path)
-    {
-        for entry in rd.flatten() {
-            apply_one(&entry.path(), change, uid, gid, false, errors);
+        let target_meta = if meta.is_symlink() {
+            fs::metadata(&path).ok()
+        } else {
+            Some(meta)
+        };
+        let is_dir = target_meta.as_ref().is_some_and(|m| m.is_dir());
+        let current_mode = target_meta.as_ref().map(|m| m.mode()).unwrap_or(0);
+        let mut report = |what: &str, r: io::Result<()>| {
+            if let Err(e) = r {
+                errors.push(format!("{what} {}: {e}", path.display()));
+            }
+        };
+        if let Some(mode) = change.mode {
+            report(
+                "chmod",
+                fs::set_permissions(
+                    &path,
+                    fs::Permissions::from_mode(mode_for(mode, current_mode, is_dir, is_top)),
+                ),
+            );
+        }
+        if uid.is_some() || gid.is_some() {
+            report("chown", std::os::unix::fs::chown(&path, uid, gid));
+        }
+        if change.recursive && is_dir {
+            match fs::read_dir(&path) {
+                Ok(rd) => {
+                    for entry in rd {
+                        match entry {
+                            Ok(de) => stack.push((de.path(), false)),
+                            Err(e) => errors.push(format!("{}: {e}", path.display())),
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
         }
     }
 }
@@ -251,13 +299,16 @@ pub type Sums = (
 
 /// Hex digest of a file, computed by the coreutils tool.
 pub fn checksum(path: &Path, algo: Algo) -> Result<String, String> {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err("Not a regular file".into());
+    }
     let mut cmd = std::process::Command::new(algo.tool());
     cmd.arg("--").arg(path);
     let out = crate::thumbs::run_tool_for(&mut cmd, Duration::from_secs(30 * 60))?;
     String::from_utf8_lossy(&out)
         .split_whitespace()
         .next()
-        .map(str::to_string)
+        .map(|s| s.trim_start_matches('\\').to_string())
         .ok_or_else(|| "No output".into())
 }
 

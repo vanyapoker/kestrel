@@ -59,6 +59,9 @@ impl App {
     /// Palette name and detail for commands whose wording depends on the layout:
     /// "Move to right pane", with the destination folder as the detail.
     pub(super) fn cmd_label(&self, cmd: Cmd) -> Option<(String, String)> {
+        if self.panes.len() < 2 {
+            return None;
+        }
         let verb = match cmd {
             Cmd::CopyToOtherPane => "Copy",
             Cmd::MoveToOtherPane => "Move",

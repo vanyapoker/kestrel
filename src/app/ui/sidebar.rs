@@ -161,19 +161,21 @@ impl App {
                             if ejectable || busy {
                                 text_rect.max.x = eject_rect.left();
                             }
-                            painter.with_clip_rect(text_rect).text(
-                                Pos2::new(rect.left() + 30.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                name,
-                                FontId::proportional(BODY),
-                                if selected {
-                                    pal().text
-                                } else if unmounted {
-                                    pal().faint
-                                } else {
-                                    pal().dim
-                                },
-                            );
+                            painter
+                                .with_clip_rect(text_rect.intersect(painter.clip_rect()))
+                                .text(
+                                    Pos2::new(rect.left() + 30.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    name,
+                                    FontId::proportional(BODY),
+                                    if selected {
+                                        pal().text
+                                    } else if unmounted {
+                                        pal().faint
+                                    } else {
+                                        pal().dim
+                                    },
+                                );
                         }
                         // Thin usage bar along the bottom of a mounted drive's row.
                         let usage = device

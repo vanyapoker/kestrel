@@ -450,7 +450,7 @@ impl App {
                                     let row = &plan.rows[i];
                                     let text = format!("{} → {}", ops_name(&row.from), ops_name(&row.to));
                                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-                                    let painter = ui.painter().with_clip_rect(rect);
+                                    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                                     painter.text(rect.left_top(), Align2::LEFT_TOP, text, FontId::proportional(BODY), if row.error.is_some() { pal().danger } else { pal().text });
                                     painter.text(rect.left_top() + vec2(0.0, 23.0), Align2::LEFT_TOP, row.error.as_deref().unwrap_or(""), FontId::proportional(11.0), pal().danger);
                                     resp.on_hover_text(format!("{} → {}", row.from.display(), row.to.display()));
@@ -583,6 +583,11 @@ impl App {
                             .on_hover_text("Files only keep an execute bit if they already had one");
                     }
                     dialog_buttons(ui, "Apply", false, &mut confirm, &mut cancel);
+                    if !ui.ctx().text_edit_focused() {
+                        ui.input_mut(|i| {
+                            confirm |= crate::app::take(i, Modifiers::NONE, Key::Enter);
+                        });
+                    }
                 }
                 Dialog::SelectPattern { pattern, focus } => {
                     let all = pattern.chars().count();
@@ -637,6 +642,10 @@ impl App {
                     ui.label(format!("“{}” already exists in this folder.", ops_name(path)));
                     ui.label(RichText::new("Saving will replace its contents.").color(pal().dim));
                     dialog_buttons(ui, "Replace", true, &mut confirm, &mut cancel);
+                    ui.input_mut(|i| {
+                        confirm |= crate::app::take(i, Modifiers::NONE, Key::Enter);
+                        cancel |= crate::app::take(i, Modifiers::NONE, Key::Backspace);
+                    });
                 }
                 Dialog::ConfirmDelete { paths } => {
                     ui.label(RichText::new("Delete permanently?").size(15.0).strong());
@@ -662,7 +671,10 @@ impl App {
         });
         if modal.should_close() {
             match &mut self.dialog {
-                // Unsaved edits ask first instead of vanishing on Esc.
+                // Unsaved edits ask first instead of vanishing on Esc; a second Esc cancels the prompt.
+                Some(Dialog::Actions(editor)) if editor.confirm_discard => {
+                    editor.confirm_discard = false;
+                }
                 Some(Dialog::Actions(editor)) if editor.dirty => editor.confirm_discard = true,
                 _ => cancel = true,
             }
@@ -727,7 +739,8 @@ impl App {
                     }
                 }
                 Some(Dialog::CloneRepo { dir, url, name, .. }) => {
-                    let mut job = crate::ops::Job::new(crate::ops::JobKind::Clone, Vec::new(), Some(dir));
+                    let mut job =
+                        crate::ops::Job::new(crate::ops::JobKind::Clone, Vec::new(), Some(dir));
                     job.name = Some(name.trim().into());
                     job.url = Some(url.trim().into());
                     self.ops.submit(job);
@@ -827,7 +840,9 @@ impl App {
 
 /// A Go To row: name over its location.
 fn goto_row(ui: &egui::Ui, rect: egui::Rect, item: &Item) {
-    let painter = ui.painter().with_clip_rect(rect.shrink(6.0));
+    let painter = ui
+        .painter()
+        .with_clip_rect(rect.shrink(6.0).intersect(ui.clip_rect()));
     painter.text(
         rect.left_top() + vec2(10.0, 4.0),
         Align2::LEFT_TOP,
@@ -846,7 +861,7 @@ fn goto_row(ui: &egui::Ui, rect: egui::Rect, item: &Item) {
 
 /// A command row: name on the left; state pill and shortcut on the right.
 fn command_row(ui: &egui::Ui, rect: egui::Rect, item: &Item) {
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let mid = rect.center().y;
     let mut right = rect.right() - 10.0;
     if !item.detail.is_empty() {
@@ -882,7 +897,8 @@ fn command_row(ui: &egui::Ui, rect: egui::Rect, item: &Item) {
         painter.galley(pill.center() - text.size() / 2.0, text, color);
         right = pill.left() - 8.0;
     }
-    let name_clip = egui::Rect::from_min_max(rect.min, egui::pos2(right, rect.max.y));
+    let name_clip = egui::Rect::from_min_max(rect.min, egui::pos2(right, rect.max.y))
+        .intersect(painter.clip_rect());
     painter.with_clip_rect(name_clip).text(
         rect.left_center() + vec2(10.0, 0.0),
         Align2::LEFT_CENTER,

@@ -435,27 +435,68 @@ impl Index {
     }
 
     fn push(&mut self, path: &Path, is_dir: bool) {
+        const MAX_ITEMS: usize = 2_000_000;
+        const MAX_NAME_BYTES: usize = 256 * 1024 * 1024;
+        if self.items.len() >= MAX_ITEMS {
+            return;
+        }
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let bytes = name.as_bytes();
+        let take = bytes.len().min(u16::MAX as usize);
+        if self.names.len().saturating_add(take) > MAX_NAME_BYTES {
+            return;
+        }
+        let Ok(name_off) = u32::try_from(self.names.len()) else {
             return;
         };
         // A folder's entries arrive together, so checking the last folder dedupes them.
         if self.dirs.last().map(PathBuf::as_path) != Some(dir) {
+            if u32::try_from(self.dirs.len()).is_err() {
+                return;
+            }
             self.dirs.push(dir.to_path_buf());
         }
-        let bytes = name.as_bytes();
+        let Ok(dir_idx) = u32::try_from(self.dirs.len() - 1) else {
+            return;
+        };
         self.items.push(Item {
-            name: self.names.len() as u32,
-            len: bytes.len().min(u16::MAX as usize) as u16,
-            dir: (self.dirs.len() - 1) as u32,
+            name: name_off,
+            len: take as u16,
+            dir: dir_idx,
             is_dir,
         });
-        self.names
-            .extend_from_slice(&bytes[..bytes.len().min(u16::MAX as usize)]);
+        self.names.extend_from_slice(&bytes[..take]);
     }
 
     /// Moves another index's items to the end of this one.
     fn append(&mut self, other: &mut Index) {
-        let (names, dirs) = (self.names.len() as u32, self.dirs.len() as u32);
+        const MAX_ITEMS: usize = 2_000_000;
+        const MAX_NAME_BYTES: usize = 256 * 1024 * 1024;
+        if self.items.len().saturating_add(other.items.len()) > MAX_ITEMS
+            || self.names.len().saturating_add(other.names.len()) > MAX_NAME_BYTES
+        {
+            other.items.clear();
+            other.names.clear();
+            other.dirs.clear();
+            return;
+        }
+        let (Ok(names), Ok(dirs)) = (
+            u32::try_from(self.names.len()),
+            u32::try_from(self.dirs.len()),
+        ) else {
+            return;
+        };
+        if names
+            .checked_add(u32::try_from(other.names.len()).unwrap_or(u32::MAX))
+            .is_none()
+            || dirs
+                .checked_add(u32::try_from(other.dirs.len()).unwrap_or(u32::MAX))
+                .is_none()
+        {
+            return;
+        }
         self.items.extend(other.items.drain(..).map(|item| Item {
             name: item.name + names,
             dir: item.dir + dirs,
@@ -842,7 +883,9 @@ impl ParallelVisitor for Visitor<'_> {
 }
 impl Drop for Visitor<'_> {
     fn drop(&mut self) {
-        self.flush();
+        if !self.cancel.load(Ordering::Relaxed) && !std::thread::panicking() {
+            self.flush();
+        }
     }
 }
 

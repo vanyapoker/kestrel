@@ -57,9 +57,10 @@ const SYSTEM_PARTS: &[&str] = &[
 ];
 
 fn in_media_dir(mnt: &str) -> bool {
+    let p = Path::new(mnt);
     ["/mnt", "/media", "/run/media"]
         .iter()
-        .any(|d| mnt.starts_with(d))
+        .any(|d| p.starts_with(d))
 }
 
 pub fn scan() -> Vec<Device> {
@@ -164,6 +165,8 @@ fn parse_lsblk(text: &str) -> Vec<Device> {
         let pkname = get(row, "PKNAME");
         let disk = if kind == "disk" {
             path.clone()
+        } else if pkname.is_empty() {
+            String::new()
         } else {
             format!("/dev/{pkname}")
         };
@@ -243,7 +246,9 @@ fn unescape(s: &str) -> String {
         if b[i] == b'\\'
             && i + 3 < b.len()
             && b[i + 1] == b'x'
-            && let Ok(v) = u8::from_str_radix(&s[i + 2..i + 4], 16)
+            && let Some(v) = std::str::from_utf8(&b[i + 2..i + 4])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
         {
             bytes.push(v);
             i += 4;
@@ -426,7 +431,7 @@ fn udisks(args: &[&str]) -> Result<String, String> {
 /// "Mounted /dev/sdc1 at /run/media/vp/ssd t5 Portable" → the mount point.
 fn mounted_at(out: &str) -> Option<PathBuf> {
     let (_, at) = out.trim().split_once(" at ")?;
-    Some(PathBuf::from(at.trim_end_matches('.')))
+    Some(PathBuf::from(at.strip_suffix('.').unwrap_or(at)))
 }
 
 /// udisks errors come wrapped in D-Bus names; keep the readable part.
@@ -540,5 +545,15 @@ Mount(1): ssd t5 Portable -> file:///run/media/vp/ssd%20t5%20Portable
             ),
             "it is in use (close files and terminals open on it)"
         );
+    }
+
+    #[test]
+    fn unescape_handles_multibyte_after_backslash_x_and_media_dir_components() {
+        assert_eq!(unescape(r"\x0ü"), r"\x0ü");
+        assert_eq!(unescape(r"\x€"), r"\x€");
+        assert_eq!(unescape(r"a\x20b"), "a b");
+        assert!(in_media_dir("/mnt/usb"));
+        assert!(!in_media_dir("/mnt_backup"));
+        assert!(!in_media_dir("/media2/foo"));
     }
 }

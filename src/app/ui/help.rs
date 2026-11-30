@@ -235,7 +235,10 @@ fn key_grid(ui: &mut Ui, rows: &[(String, String)]) {
             pal().dim,
         );
         painter
-            .with_clip_rect(rect.with_max_x(keys.left() - 12.0))
+            .with_clip_rect(
+                rect.with_max_x(keys.left() - 12.0)
+                    .intersect(painter.clip_rect()),
+            )
             .text(
                 rect.left_center() + vec2(8.0, 0.0),
                 Align2::LEFT_CENTER,

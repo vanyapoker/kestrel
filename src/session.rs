@@ -58,11 +58,7 @@ impl Default for Session {
 }
 
 pub fn file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("kestrel/session"))
+    Some(crate::util::xdg_dir("XDG_STATE_HOME", ".local/state")?.join("kestrel/session"))
 }
 
 pub fn load() -> Option<Session> {
@@ -75,12 +71,44 @@ pub fn save(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 pub fn save_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let (tmp, mut file) = loop {
+        let candidate = dir.join(format!(
+            ".{base}.{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let res = file
+        .write_all(data)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&tmp, path)
+        });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn sort_name(s: SortKey) -> &'static str {
@@ -178,8 +206,20 @@ pub fn parse(text: &str) -> Session {
             "sidebar" => s.show_sidebar = on,
             "git_marks" => s.git_marks = on,
             "collapsed" if !rest.is_empty() => s.collapsed.push(rest.to_string()),
-            "sidebar_width" => s.sidebar_width = rest.parse().ok(),
-            "preview_width" => s.preview_width = rest.parse().ok(),
+            "sidebar_width" => {
+                s.sidebar_width = rest
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|w| w.is_finite())
+                    .map(|w| w.clamp(48.0, 1000.0));
+            }
+            "preview_width" => {
+                s.preview_width = rest
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|w| w.is_finite())
+                    .map(|w| w.clamp(120.0, 1600.0));
+            }
             "active_pane" => s.active_pane = rest.parse().unwrap_or(0),
             "split_ratio" => {
                 if let Ok(ratio) = rest.parse::<f32>()

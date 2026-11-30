@@ -271,20 +271,26 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), String> {
         )
     };
     if result == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} → {}: {}",
-            from.display(),
-            to.display(),
-            std::io::Error::last_os_error()
-        ))
+        return Ok(());
     }
+    let err = std::io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Err(format!("{} already exists", to.display()));
+        }
+        return std::fs::rename(from, to)
+            .map_err(|e| format!("{} → {}: {e}", from.display(), to.display()));
+    }
+    Err(format!("{} → {}: {err}", from.display(), to.display()))
 }
 
 /// Stage all sources beside their originals, then install every new name using
 /// RENAME_NOREPLACE. This supports cycles and never replaces a concurrently-created file.
 pub fn apply(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let sources: HashSet<_> = pairs.iter().map(|(from, _)| from).collect();
     if sources.len() != pairs.len() {
@@ -302,11 +308,16 @@ pub fn apply(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
         {
             return Err("Rename parent and child folders separately".into());
         }
-        if std::fs::symlink_metadata(from).is_err() {
+        let Ok(from_meta) = std::fs::symlink_metadata(from) else {
             return Err(format!("{} is no longer available", from.display()));
-        }
-        if !sources.contains(to) && std::fs::symlink_metadata(to).is_ok() {
-            return Err(format!("{} already exists", to.display()));
+        };
+        if !sources.contains(to)
+            && let Ok(to_meta) = std::fs::symlink_metadata(to)
+        {
+            let same_inode = from_meta.dev() == to_meta.dev() && from_meta.ino() == to_meta.ino();
+            if !same_inode {
+                return Err(format!("{} already exists", to.display()));
+            }
         }
     }
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();

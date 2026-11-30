@@ -21,10 +21,14 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 uninstall() {
+    local self_dir=""
+    if [ -n "${BASH_SOURCE[0]:-}" ]; then
+        self_dir="$(dirname "${BASH_SOURCE[0]}")"
+    fi
     if [ -f "$DATA/kestrel/integrate.sh" ]; then
         bash "$DATA/kestrel/integrate.sh" --uninstall
-    elif [ -f "$(dirname "${BASH_SOURCE[0]}")/scripts/integrate.sh" ]; then
-        bash "$(dirname "${BASH_SOURCE[0]}")/scripts/integrate.sh" --uninstall
+    elif [ -n "$self_dir" ] && [ -f "$self_dir/scripts/integrate.sh" ]; then
+        bash "$self_dir/scripts/integrate.sh" --uninstall
     else
         die "desktop integration helper is missing; reinstall before uninstalling"
     fi
@@ -97,11 +101,7 @@ cargo build --release --locked
 install -Dm755 target/release/kestrel "$BIN/kestrel"
 install -Dm644 assets/kestrel.svg "$DATA/icons/hicolor/scalable/apps/kestrel.svg"
 install -Dm644 assets/kestrel.desktop "$DATA/applications/kestrel.desktop"
-cat > "$BIN/kestrel-update" <<EOF
-#!/bin/sh
-# Updates Kestrel from $SRC
-exec bash "$SRC/install.sh" --update
-EOF
+printf '#!/usr/bin/env bash\n# Updates Kestrel\nexec bash %q --update\n' "$SRC/install.sh" > "$BIN/kestrel-update"
 chmod 755 "$BIN/kestrel-update"
 
 bash "$SRC/scripts/integrate.sh"

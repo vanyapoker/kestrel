@@ -90,7 +90,10 @@ fn subfolders(dir: &Path) -> Vec<String> {
 }
 
 pub fn expand_tilde(s: &str) -> PathBuf {
-    if let Some(rest) = s.strip_prefix('~') {
+    if s == "~" {
+        return fsops::home_dir();
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
         return fsops::home_dir().join(rest.trim_start_matches('/'));
     }
     PathBuf::from(s)
@@ -129,5 +132,13 @@ mod tests {
         assert!(c.candidates(&format!("{base}music"), false).is_empty());
         assert!(c.candidates("no-slash", false).is_empty());
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn expand_tilde_only_expands_own_home() {
+        let home = fsops::home_dir();
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/docs"), home.join("docs"));
+        assert_eq!(expand_tilde("~other/docs"), PathBuf::from("~other/docs"));
     }
 }

@@ -68,11 +68,7 @@ pub struct Sizes {
 }
 
 pub fn store_file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("kestrel/folder-sizes"))
+    Some(crate::util::xdg_dir("XDG_CACHE_HOME", ".cache")?.join("kestrel/folder-sizes"))
 }
 
 fn encode(sizes: &[(&Path, u64)]) -> Vec<u8> {
@@ -263,8 +259,9 @@ impl Sizes {
         }
         let mut changed = false;
         let mut next_expiry = None::<Instant>;
+        let mut to_spawn: Vec<PathBuf> = Vec::new();
         {
-            let mut cache = self.cache.lock().expect("lock poisoned");
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if now >= self.sweep_at || cache.len() > MAX_CACHED.max(pinned.len()) {
                 cache.retain(|p, v| {
                     now.saturating_duration_since(v.at) < TTL || pinned.contains(p.as_path())
@@ -314,80 +311,78 @@ impl Sizes {
                     changed |= sizes.remove(path).is_some();
                     sizing.insert(path.to_path_buf());
                 }
-                if self.jobs.len() >= self.pool.current_num_threads()
-                    || self.jobs.values().any(|j| overlaps(&j.path, path))
-                {
-                    continue;
-                }
-                self.generation += 1;
-                let generation = self.generation;
-                let cancel = Arc::new(AtomicBool::new(false));
-                let stale = Arc::new(AtomicBool::new(false));
-                self.jobs.insert(
-                    generation,
-                    Job {
-                        path: path.to_path_buf(),
-                        cancel: cancel.clone(),
-                        stale: stale.clone(),
-                    },
-                );
-                let (path, cache, tx, ctx) = (
-                    path.to_path_buf(),
-                    self.cache.clone(),
-                    self.tx.clone(),
-                    self.ctx.clone(),
-                );
-                self.pool.spawn(move || {
-                    // Aggregation must not renew the lifetime of reused totals.
-                    // A job-wide minimum is conservative for sibling branches and
-                    // ensures every parent expires with its oldest dependency.
-                    let as_of = Mutex::new(Instant::now());
-                    let device = fsops::device_of(&path);
-                    let allowed = device.is_some()
-                        && path.parent().and_then(fsops::device_of) == device
-                        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-                    if let Some(device) = device.filter(|_| allowed) {
-                        fsops::dir_size(
-                            &path,
-                            device,
-                            &cancel,
-                            &|p| {
-                                let cached = cache
-                                    .lock()
-                                    .expect("lock poisoned")
-                                    .get(p)
-                                    .filter(|v| v.device == device && v.at.elapsed() < TTL)
-                                    .cloned();
-                                let value = cached?;
-                                let usage = value.usage?;
-                                let mut oldest = as_of.lock().expect("lock poisoned");
-                                *oldest = (*oldest).min(value.at);
-                                Some(usage)
-                            },
-                            &|p, usage| {
-                                let value = Cached {
-                                    usage: Some(usage.clone()),
-                                    device,
-                                    at: *as_of.lock().expect("lock poisoned"),
-                                };
-                                publish(&cache, (&cancel, &stale), &path, p, value);
-                                // Coalesced: shows nested folders open in other
-                                // columns as they finish, without a frame each.
-                                ctx.request_repaint_after(Duration::from_millis(50));
-                            },
-                        );
-                    } else {
-                        let value = Cached {
-                            usage: None,
-                            device: device.unwrap_or(0),
-                            at: Instant::now(),
-                        };
-                        publish(&cache, (&cancel, &stale), &path, &path, value);
-                    }
-                    let _ = tx.send(generation);
-                    ctx.request_repaint();
-                });
+                to_spawn.push(path.to_path_buf());
             }
+        }
+        for path in to_spawn {
+            if self.jobs.len() >= self.pool.current_num_threads()
+                || self.jobs.values().any(|j| overlaps(&j.path, &path))
+            {
+                continue;
+            }
+            self.generation += 1;
+            let generation = self.generation;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stale = Arc::new(AtomicBool::new(false));
+            self.jobs.insert(
+                generation,
+                Job {
+                    path: path.clone(),
+                    cancel: cancel.clone(),
+                    stale: stale.clone(),
+                },
+            );
+            let (cache, tx, ctx) = (self.cache.clone(), self.tx.clone(), self.ctx.clone());
+            self.pool.spawn(move || {
+                // Aggregation must not renew the lifetime of reused totals.
+                // A job-wide minimum is conservative for sibling branches and
+                // ensures every parent expires with its oldest dependency.
+                let as_of = Mutex::new(Instant::now());
+                let device = fsops::device_of(&path);
+                let allowed = device.is_some()
+                    && path.parent().and_then(fsops::device_of) == device
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+                if let Some(device) = device.filter(|_| allowed) {
+                    fsops::dir_size(
+                        &path,
+                        device,
+                        &cancel,
+                        &|p| {
+                            let cached = cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(p)
+                                .filter(|v| v.device == device && v.at.elapsed() < TTL)
+                                .cloned();
+                            let value = cached?;
+                            let usage = value.usage?;
+                            let mut oldest = as_of.lock().unwrap_or_else(|e| e.into_inner());
+                            *oldest = (*oldest).min(value.at);
+                            Some(usage)
+                        },
+                        &|p, usage| {
+                            let value = Cached {
+                                usage: Some(usage.clone()),
+                                device,
+                                at: *as_of.lock().unwrap_or_else(|e| e.into_inner()),
+                            };
+                            publish(&cache, (&cancel, &stale), &path, p, value);
+                            // Coalesced: shows nested folders open in other
+                            // columns as they finish, without a frame each.
+                            ctx.request_repaint_after(Duration::from_millis(50));
+                        },
+                    );
+                } else {
+                    let value = Cached {
+                        usage: None,
+                        device: device.unwrap_or(0),
+                        at: Instant::now(),
+                    };
+                    publish(&cache, (&cancel, &stale), &path, &path, value);
+                }
+                let _ = tx.send(generation);
+                ctx.request_repaint();
+            });
         }
         // Nonrecursive watches cannot detect every descendant edit. Expiry is a
         // freshness backstop, including while the window is otherwise idle.

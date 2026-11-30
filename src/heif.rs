@@ -21,9 +21,20 @@ pub struct Images {
 }
 
 fn context(path: &Path) -> Result<HeifContext<'static>, String> {
-    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_FILE_BYTES {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Not a regular file".into());
+    }
+    if meta.len() > MAX_FILE_BYTES {
         return Err("Image too large to preview".into());
     }
+    drop(file);
     let path = path.to_str().ok_or("HEIC path is not valid UTF-8")?;
     let mut context = HeifContext::read_from_file(path).map_err(|e| format!("HEIC read: {e}"))?;
     context.set_max_decoding_threads(0);
@@ -83,6 +94,32 @@ impl Images {
         match &self.contents {
             Contents::Stills(ids) => ids.len(),
             Contents::Sequence(count) => *count,
+        }
+    }
+
+    /// Decode only the primary/first frame without scanning every frame in a sequence.
+    pub fn render_first(path: &Path, max: u32) -> Result<crate::thumbs::Rendered, String> {
+        let ctx = context(path)?;
+        if ctx.has_sequence() {
+            let track = ctx.track(0).ok_or("HEIC sequence has no image track")?;
+            let size = track
+                .image_resolution()
+                .ok()
+                .map(|s| (u32::from(s.width), u32::from(s.height)));
+            if let Some((w, h)) = size
+                && u64::from(w) * u64::from(h) * 4 > MAX_DECODED_BYTES
+            {
+                return Err("Image too large to preview".into());
+            }
+            let image = track
+                .decode_next_image(ColorSpace::Rgb(RgbChroma::Rgba), None)
+                .map_err(|e| format!("HEIC sequence: {e}"))?;
+            render_image(&image, max, size, None, None)
+        } else {
+            let primary = ctx
+                .primary_image_handle()
+                .map_err(|e| format!("HEIC read: {e}"))?;
+            decode_handle(&primary, max)
         }
     }
 
@@ -173,6 +210,9 @@ fn render_image(
         .interleaved
         .ok_or("HEIC decoder returned no pixels")?;
     let (w, h) = (plane.width, plane.height);
+    if w == 0 || h == 0 || plane.stride == 0 {
+        return Err("Invalid HEIC dimensions".into());
+    }
     if u64::from(w) * u64::from(h) * 4 > MAX_DECODED_BYTES {
         return Err("Image too large to preview".into());
     }
@@ -182,7 +222,10 @@ fn render_image(
     if plane.stride < row {
         return Err("Invalid HEIC pixel stride".into());
     }
-    let mut pixels = Vec::with_capacity(row * h as usize);
+    let total = row
+        .checked_mul(h as usize)
+        .ok_or("Invalid HEIC dimensions")?;
+    let mut pixels = Vec::with_capacity(total);
     for line in plane.data.chunks(plane.stride).take(h as usize) {
         pixels.extend_from_slice(line.get(..row).ok_or("Invalid HEIC pixels")?);
     }

@@ -12,10 +12,56 @@ use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.kestrel";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 
-/// Pickers in flight: request handle -> child pid, so `Request.Close` can cancel them.
-fn running() -> &'static Mutex<HashMap<String, u32>> {
-    static RUNNING: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+enum RunningState {
+    Starting {
+        cancelled: bool,
+    },
+    Running {
+        pid: u32,
+        pidfd: Option<std::os::fd::OwnedFd>,
+    },
+}
+
+/// Pickers in flight: request handle -> state, so `Request.Close` can cancel them safely.
+fn running() -> &'static Mutex<HashMap<String, RunningState>> {
+    static RUNNING: OnceLock<Mutex<HashMap<String, RunningState>>> = OnceLock::new();
     RUNNING.get_or_init(Default::default)
+}
+
+fn open_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: `SYS_pidfd_open` takes a pid and flags; returns a new fd or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `pidfd_open` succeeded, so `fd` is an open descriptor owned by us.
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+fn send_sigterm(pid: u32, pidfd: Option<&std::os::fd::OwnedFd>) {
+    use std::os::fd::AsRawFd;
+    if let Some(fd) = pidfd {
+        // SAFETY: `fd` is a valid pidfd; null siginfo uses default kernel info.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            );
+        }
+    } else if let Ok(p) = libc::pid_t::try_from(pid)
+        && p > 0
+    {
+        // SAFETY: `kill` has no memory-safety preconditions.
+        unsafe { libc::kill(p, libc::SIGTERM) };
+    }
 }
 
 type Results = HashMap<String, OwnedValue>;
@@ -27,13 +73,14 @@ struct RequestObj {
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl RequestObj {
     fn close(&self) {
-        if let Some(pid) = running()
-            .lock()
-            .expect("lock poisoned")
-            .remove(&self.handle)
-        {
-            // SAFETY: `kill` has no memory-safety preconditions.
-            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(&self.handle) {
+            Some(RunningState::Starting { cancelled }) => *cancelled = true,
+            Some(RunningState::Running { pid, pidfd }) => {
+                send_sigterm(*pid, pidfd.as_ref());
+                map.remove(&self.handle);
+            }
+            None => {}
         }
     }
 }
@@ -88,14 +135,23 @@ fn request(
     app: &str,
     parent: &str,
 ) -> Request {
-    let filters = if kind == Kind::Folder {
+    let mut filters = if kind == Kind::Folder {
         Vec::new()
     } else {
         filters(options)
     };
-    let filter_index = current_filter(options)
-        .and_then(|c| filters.iter().position(|f| *f == c))
-        .unwrap_or(0);
+    let filter_index = if kind == Kind::Folder {
+        0
+    } else if let Some(c) = current_filter(options) {
+        if let Some(pos) = filters.iter().position(|f| *f == c) {
+            pos
+        } else {
+            filters.push(c);
+            filters.len() - 1
+        }
+    } else {
+        0
+    };
     let text = |key: &str| {
         options
             .get(key)
@@ -111,7 +167,7 @@ fn request(
         kind,
         multiple: kind != Kind::Save && flag(options, "multiple"),
         title: title.to_owned(),
-        accept_label: text("accept_label").unwrap_or_default().replace('_', ""),
+        accept_label: unescape_mnemonic(&text("accept_label").unwrap_or_default()),
         dir: current_file
             .as_ref()
             .and_then(|p| p.parent())
@@ -128,7 +184,25 @@ fn request(
         filter_index,
         parent: parent.to_owned(),
         app: app.to_owned(),
+        nul: true,
     }
+}
+
+/// Strips GTK mnemonic underscores while preserving escaped `__` as a literal `_`.
+fn unescape_mnemonic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if chars.peek() == Some(&'_') {
+                chars.next();
+                out.push('_');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 type RawFilter = (String, Vec<(u32, String)>);
@@ -166,6 +240,11 @@ fn byte_path(options: &HashMap<String, OwnedValue>, key: &str) -> Option<PathBuf
 /// Runs a picker and answers the portal: 0 with `uris` when something was chosen, 1 when cancelled.
 async fn serve(conn: &zbus::Connection, handle: ObjectPath<'_>, req: Request) -> (u32, Results) {
     let handle = handle.to_string();
+    // Register `Starting` before exporting `RequestObj` so an early `Request.Close` is not lost.
+    running()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle.clone(), RunningState::Starting { cancelled: false });
     // Registered for the length of the request so the portal can cancel it.
     let _ = conn
         .object_server()
@@ -183,7 +262,10 @@ async fn serve(conn: &zbus::Connection, handle: ObjectPath<'_>, req: Request) ->
         let _ = tx.send_blocking(run_picker(&child_req, &key));
     });
     let (paths, filter) = rx.recv().await.unwrap_or_default();
-    running().lock().expect("lock poisoned").remove(&handle);
+    running()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
     let _ = conn
         .object_server()
         .remove::<RequestObj, _>(handle.as_str())
@@ -208,6 +290,16 @@ async fn serve(conn: &zbus::Connection, handle: ObjectPath<'_>, req: Request) ->
 
 /// Returns the chosen paths and, when the picker reported one, the index of the filter in use.
 fn run_picker(req: &Request, key: &str) -> (Vec<PathBuf>, Option<usize>) {
+    use std::os::unix::ffi::OsStrExt;
+    {
+        let map = running().lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            map.get(key),
+            Some(RunningState::Starting { cancelled: true }) | None
+        ) {
+            return (Vec::new(), None);
+        }
+    }
     let mut exe = std::env::current_exe().unwrap_or_else(|_| "kestrel".into());
     // After an update the running binary has been replaced on disk.
     if let Some(s) = exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
@@ -222,35 +314,60 @@ fn run_picker(req: &Request, key: &str) -> (Vec<PathBuf>, Option<usize>) {
         eprintln!("kestrel: could not start the picker");
         return (Vec::new(), None);
     };
+    let pid = child.id();
+    let pidfd = open_pidfd(pid);
+    let early_cancel = {
+        let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(key) {
+            Some(RunningState::Starting { cancelled: true }) | None => {
+                map.remove(key);
+                true
+            }
+            _ => {
+                map.insert(key.to_owned(), RunningState::Running { pid, pidfd });
+                false
+            }
+        }
+    };
+    if early_cancel {
+        send_sigterm(pid, open_pidfd(pid).as_ref());
+        let _ = child.wait_with_output();
+        return (Vec::new(), None);
+    }
+    let out = child.wait_with_output();
     running()
         .lock()
-        .expect("lock poisoned")
-        .insert(key.to_owned(), child.id());
-    let Ok(out) = child.wait_with_output() else {
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+    let Ok(out) = out else {
         return (Vec::new(), None);
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let paths = text
-        .lines()
-        .filter(|l| l.starts_with('/'))
-        .map(PathBuf::from)
-        .collect();
-    let filter = text
-        .lines()
-        .find_map(|l| l.strip_prefix("#filter "))
-        .and_then(|n| n.trim().parse().ok());
+    let mut paths = Vec::new();
+    let mut filter = None;
+    for chunk in out.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some(rest) = chunk.strip_prefix(b"#filter ") {
+            if let Ok(s) = std::str::from_utf8(rest) {
+                filter = s.trim().parse().ok();
+            }
+        } else if chunk.starts_with(b"/") {
+            paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(chunk)));
+        }
+    }
     (paths, filter)
 }
 
-/// Serves the backend until the process is killed.
+/// Serves the backend until the D-Bus session disconnects or the process is killed.
 pub fn run() -> zbus::Result<()> {
-    let _conn = zbus::blocking::connection::Builder::session()?
+    let conn = zbus::blocking::connection::Builder::session()?
         .name(BUS_NAME)?
         .serve_at(PORTAL_PATH, FileChooser)?
         .build()?;
-    loop {
-        std::thread::park();
-    }
+    let proxy = zbus::blocking::fdo::DBusProxy::new(&conn)?;
+    let _ = proxy.receive_name_lost()?.next();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -308,7 +425,14 @@ mod tests {
         let req = request(Kind::Open, "Open", &options, "app", "wayland:h");
         assert_eq!(req.filters.len(), 2);
         assert_eq!(req.filter_index, 1);
-        assert_eq!((req.app.as_str(), req.parent.as_str()), ("app", "wayland:h"));
-        assert!(request(Kind::Folder, "F", &options, "", "").filters.is_empty());
+        assert_eq!(
+            (req.app.as_str(), req.parent.as_str()),
+            ("app", "wayland:h")
+        );
+        assert!(
+            request(Kind::Folder, "F", &options, "", "")
+                .filters
+                .is_empty()
+        );
     }
 }

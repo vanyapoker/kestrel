@@ -205,13 +205,15 @@ impl ActionsEditor {
                     } else {
                         pal().danger
                     };
-                    ui.painter().with_clip_rect(rect.shrink(4.0)).text(
-                        rect.left_center() + vec2(8.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        name,
-                        FontId::proportional(BODY),
-                        color,
-                    );
+                    ui.painter()
+                        .with_clip_rect(rect.shrink(4.0).intersect(ui.clip_rect()))
+                        .text(
+                            rect.left_center() + vec2(8.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            name,
+                            FontId::proportional(BODY),
+                            color,
+                        );
                     if resp.clicked() {
                         self.selected = i;
                     }

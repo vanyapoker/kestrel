@@ -227,21 +227,7 @@ pub(in crate::app) fn preview_table(ui: &mut Ui, table: &Table) {
             let hover_row = hover
                 .filter(|h| clip.contains(*h) && h.y > clip.top() + row_h)
                 .map(|h| ((h.y - rect.top()) / row_h) as usize);
-            // Columns whose first rows are all numbers are right-aligned.
-            let numeric: Vec<bool> = (0..xs.len() - 1)
-                .map(|c| {
-                    let mut cells = table
-                        .rows
-                        .iter()
-                        .skip(1)
-                        .take(50)
-                        .filter_map(|r| r.get(c))
-                        .filter(|t| !t.is_empty())
-                        .peekable();
-                    cells.peek().is_some()
-                        && cells.all(|t| t.trim().replace(',', "").parse::<f64>().is_ok())
-                })
-                .collect();
+            let numeric = &table.numeric;
             let (mut tooltip, mut on_link) = (None, false);
             let mut draw_row = |row_index: usize, y: f32, color: Color32, clip: Rect| {
                 for (col, text) in table.rows[row_index].iter().enumerate().take(xs.len() - 1) {
@@ -254,7 +240,9 @@ pub(in crate::app) fn preview_table(ui: &mut Ui, table: &Table) {
                         continue;
                     }
                     let galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
-                    let x = if numeric[col] && galley.size().x <= r.width() - 2.0 * PAD {
+                    let x = if numeric.get(col).copied().unwrap_or(false)
+                        && galley.size().x <= r.width() - 2.0 * PAD
+                    {
                         r.right() - PAD - galley.size().x
                     } else {
                         r.left() + PAD
@@ -371,6 +359,9 @@ pub(in crate::app) fn preview_image(
     view: &mut ImageView,
 ) -> Option<u32> {
     let area = ui.available_rect_before_wrap();
+    if !area.is_positive() {
+        return None;
+    }
     let response = ui.allocate_rect(area, Sense::click_and_drag());
     let orig = vec2(dims.0.max(1) as f32, dims.1.max(1) as f32);
     let texture = tex.size_vec2();

@@ -51,6 +51,7 @@ fn data_dirs() -> Vec<PathBuf> {
         .unwrap_or_default();
     let user = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join(".local/share"));
     let system = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
     let system: Vec<PathBuf> = if system.is_empty() {
@@ -71,6 +72,7 @@ fn config_dirs() -> Vec<PathBuf> {
         .unwrap_or_default();
     let user = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
     let system = std::env::var("XDG_CONFIG_DIRS").unwrap_or_else(|_| "/etc/xdg".into());
     std::iter::once(user)
@@ -126,8 +128,15 @@ impl Db {
 
         // Earlier dirs (the user's) take precedence for the same id.
         let mut seen = HashSet::new();
+        let mut visited_dirs = HashSet::new();
         for dir in &dirs {
-            scan_apps(&dir.join("applications"), "", &mut seen, &mut db.apps);
+            scan_apps(
+                &dir.join("applications"),
+                "",
+                &mut seen,
+                &mut visited_dirs,
+                &mut db.apps,
+            );
         }
         db.apps.sort_by_key(|a| a.name.to_lowercase());
 
@@ -228,8 +237,19 @@ fn glob_match(glob: &str, name: &str) -> bool {
 
 fn looks_like_text(path: &Path) -> bool {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let mut buf = [0u8; 4096];
-    let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)) else {
+    let Ok(n) = f.read(&mut buf) else {
         return false;
     };
     // A cut-off multibyte character at the end still counts as text.
@@ -238,7 +258,20 @@ fn looks_like_text(path: &Path) -> bool {
         && std::str::from_utf8(&buf[..n]).map_or_else(|e| e.valid_up_to() + 4 > n, |_| true)
 }
 
-fn scan_apps(dir: &Path, prefix: &str, seen: &mut HashSet<String>, out: &mut Vec<DesktopApp>) {
+fn scan_apps(
+    dir: &Path,
+    prefix: &str,
+    seen: &mut HashSet<String>,
+    visited: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<DesktopApp>,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return;
+    };
+    if !visited.insert((meta.dev(), meta.ino())) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -247,7 +280,7 @@ fn scan_apps(dir: &Path, prefix: &str, seen: &mut HashSet<String>, out: &mut Vec
         let name = de.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
             // Subfolders give ids like `kde-foo.desktop` (desktop entry spec).
-            scan_apps(&path, &format!("{prefix}{name}-"), seen, out);
+            scan_apps(&path, &format!("{prefix}{name}-"), seen, visited, out);
             continue;
         }
         if !name.ends_with(".desktop") {
@@ -406,21 +439,12 @@ fn split_exec(exec: &str) -> Vec<String> {
 }
 
 fn file_uri(p: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let mut s = String::from("file://");
-    for &b in p.as_os_str().as_bytes() {
-        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
-            s.push(b as char);
-        } else {
-            s += &format!("%{b:02X}");
-        }
-    }
-    s
+    crate::util::file_uri(p)
 }
 
 /// The command line that opens `paths` with `app`.
-fn command_line(app: &DesktopApp, paths: &[PathBuf]) -> Vec<String> {
-    let mut out = Vec::new();
+fn command_line(app: &DesktopApp, paths: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = Vec::new();
     let mut used = false;
     for arg in split_exec(&app.exec) {
         match arg.as_str() {
@@ -428,19 +452,19 @@ fn command_line(app: &DesktopApp, paths: &[PathBuf]) -> Vec<String> {
                 // Single-file apps get the first file; `launch` starts one per extra file.
                 if let Some(p) = paths.first() {
                     out.push(if arg == "%f" {
-                        p.to_string_lossy().into_owned()
+                        p.as_os_str().to_os_string()
                     } else {
-                        file_uri(p)
+                        file_uri(p).into()
                     });
                 }
                 used = true;
             }
             "%F" => {
-                out.extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+                out.extend(paths.iter().map(|p| p.as_os_str().to_os_string()));
                 used = true;
             }
             "%U" => {
-                out.extend(paths.iter().map(|p| file_uri(p)));
+                out.extend(paths.iter().map(|p| file_uri(p).into()));
                 used = true;
             }
             "%i" | "%c" | "%k" => {}
@@ -456,13 +480,13 @@ fn command_line(app: &DesktopApp, paths: &[PathBuf]) -> Vec<String> {
                     }
                 }
                 if !cleaned.is_empty() {
-                    out.push(cleaned);
+                    out.push(cleaned.into());
                 }
             }
         }
     }
     if !used {
-        out.extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+        out.extend(paths.iter().map(|p| p.as_os_str().to_os_string()));
     }
     out
 }
@@ -502,8 +526,10 @@ pub fn launch(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
             }
             [] => {}
         }
-        cmd.spawn()
+        let child = cmd
+            .spawn()
             .map_err(|e| format!("Couldn't start {}: {e}", app.name))?;
+        crate::fsops::reap(child);
     }
     Ok(())
 }

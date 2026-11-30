@@ -43,7 +43,6 @@ pub(super) use preview::{preview_code, preview_text};
 
 impl App {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
-        self.sync_columns();
         let mut actions = Vec::new();
         ui.ctx().data_mut(|d| {
             d.remove_temp::<PathBuf>(drop_target_id());
@@ -165,6 +164,7 @@ impl App {
                         Sense::click_and_drag(),
                     );
                     if response.dragged_by(egui::PointerButton::Primary)
+                        && full.width() > 0.0
                         && let Some(pos) = response.interact_pointer_pos()
                     {
                         self.split_ratio = ((pos.x - full.left()) / full.width()).clamp(0.15, 0.85);
@@ -376,6 +376,8 @@ impl App {
                 actions.push(Action::Navigate(target));
             } else if target.is_file() {
                 fsops::open_default(&target);
+            } else {
+                self.toast_error(format!("Folder not found: {}", target.display()));
             }
             self.path_edit = None;
         } else if resp.lost_focus() {
@@ -883,7 +885,7 @@ impl App {
             .corner_radius(CornerRadius::same(6))
             .stroke(Stroke::new(
                 1.0,
-                if self.tab_in(p).search.is_some() {
+                if self.tab_in_pane(p).search.is_some() {
                     pal().accent
                 } else {
                     pal().border
@@ -932,7 +934,7 @@ impl App {
                 return;
             }
 
-            let path = self.tab_in(p).path.clone();
+            let path = self.tab_in_pane(p).path.clone();
             let bg = ui.interact(ui.max_rect(), ui.id().with(("crumbs_bg", p)), Sense::click());
             if bg.clicked() {
                 actions.push(Action::FocusPane(p));
@@ -993,11 +995,6 @@ impl App {
                 }
             });
         });
-    }
-
-    fn tab_in(&self, p: usize) -> &Tab {
-        let pane = &self.panes[p];
-        &pane.tabs[pane.active]
     }
 
     // ------------------------------------------------------------ list view
@@ -1338,8 +1335,8 @@ fn rubber_band(
     };
     if speed != 0.0 {
         tab.force_offset = Some((tab.scroll_offset + speed * 0.4).max(0.0));
+        ctx.request_repaint();
     }
-    ctx.request_repaint();
 }
 
 /// (free, total) bytes of the filesystem at `path`, cached for a few seconds.
@@ -1633,7 +1630,11 @@ fn row_interactions(
             }
         };
         item(ui, "Open", "Enter", Action::OpenEntry(vi));
-        if !e.is_dir && e.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sh")) {
+        if !e.is_dir
+            && e.path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
+        {
             item(ui, "Run in terminal", "", Action::RunScript(e.path.clone()));
         }
         if crate::fsops::in_trash(&tab.path) {
@@ -1718,7 +1719,10 @@ fn row_interactions(
         let term = if e.is_dir {
             e.path.clone()
         } else {
-            tab.path.clone()
+            e.path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| tab.path.clone())
         };
         item(ui, "Open terminal here", "", Action::OpenTerminal(term));
         let mut git_actions = Vec::new();
@@ -1972,7 +1976,10 @@ fn paint_git_letter(
         && let Some(l) = m.letter()
     {
         painter.text(
-            Pos2::new((name_rect.right() + 6.0).min(right - 10.0), name_rect.center().y),
+            Pos2::new(
+                (name_rect.right() + 6.0).min(right - 10.0),
+                name_rect.center().y,
+            ),
             Align2::LEFT_CENTER,
             l,
             FontId::monospace(11.0),
@@ -1999,10 +2006,13 @@ fn paint_row(painter: &Painter, rect: Rect, style: &RowPaint, e: &Entry, look: N
         cat,
     );
     let name_color = name_color(e, look.mark);
-    let name_clip = painter.with_clip_rect(Rect::from_x_y_ranges(
-        cols.name.0..=cols.name.1 - git_reserve(look.mark),
-        rect.y_range(),
-    ));
+    let name_clip = painter.with_clip_rect(
+        Rect::from_x_y_ranges(
+            cols.name.0..=cols.name.1 - git_reserve(look.mark),
+            rect.y_range(),
+        )
+        .intersect(painter.clip_rect()),
+    );
     let name_rect = paint_name(
         &name_clip,
         Pos2::new(cols.name.0, cy),
@@ -2059,7 +2069,9 @@ fn paint_row(painter: &Painter, rect: Rect, style: &RowPaint, e: &Entry, look: N
             None => e.ext.to_uppercase(),
         };
         painter
-            .with_clip_rect(Rect::from_x_y_ranges(k.0..=k.1, rect.y_range()))
+            .with_clip_rect(
+                Rect::from_x_y_ranges(k.0..=k.1, rect.y_range()).intersect(painter.clip_rect()),
+            )
             .text(
                 Pos2::new(k.0, cy),
                 Align2::LEFT_CENTER,
@@ -2336,21 +2348,52 @@ pub(super) fn name_job(
     let hits = query.highlights(name);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
-    for (i, c) in name.chars().enumerate() {
-        let hit = hits.binary_search(&i).is_ok();
+    let normal = egui::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    if hits.is_empty() {
+        job.append(name, 0.0, normal);
+        return job;
+    }
+    let accent = pal().accent;
+    let highlighted = egui::TextFormat {
+        font_id: font,
+        color: accent,
+        underline: Stroke::new(1.0, accent),
+        ..Default::default()
+    };
+    let mut run_start = 0usize;
+    let mut run_hit: Option<bool> = None;
+    for (ci, (bi, _)) in name.char_indices().enumerate() {
+        let hit = hits.binary_search(&ci).is_ok();
+        match run_hit {
+            Some(prev) if prev != hit => {
+                job.append(
+                    &name[run_start..bi],
+                    0.0,
+                    if prev {
+                        highlighted.clone()
+                    } else {
+                        normal.clone()
+                    },
+                );
+                run_start = bi;
+                run_hit = Some(hit);
+            }
+            None => {
+                run_start = bi;
+                run_hit = Some(hit);
+            }
+            _ => {}
+        }
+    }
+    if let Some(prev) = run_hit {
         job.append(
-            &c.to_string(),
+            &name[run_start..],
             0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                color: if hit { pal().accent } else { color },
-                underline: if hit {
-                    Stroke::new(1.0, pal().accent)
-                } else {
-                    Stroke::NONE
-                },
-                ..Default::default()
-            },
+            if prev { highlighted } else { normal },
         );
     }
     job

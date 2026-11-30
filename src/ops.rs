@@ -400,7 +400,10 @@ impl Ops {
     pub fn submit(&self, job: Job) {
         if job.srcs.is_empty()
             && job.image.is_none()
-            && !matches!(job.kind, JobKind::EmptyTrash | JobKind::PasteImage | JobKind::Clone)
+            && !matches!(
+                job.kind,
+                JobKind::EmptyTrash | JobKind::PasteImage | JobKind::Clone
+            )
         {
             return;
         }
@@ -579,6 +582,9 @@ impl Worker {
                 // over "foo"). Park it, bring the replaced item back, then finish.
                 let mut parked = Vec::new();
                 for (orig, cur) in &job.pairs {
+                    if self.cancelled() {
+                        break;
+                    }
                     if !job.restore.iter().any(|(r, _)| orig.starts_with(r)) {
                         self.move_back(orig, cur, &mut done);
                         continue;
@@ -632,7 +638,10 @@ impl Worker {
                 done.summary = format!("Extracted {what}");
             }
             JobKind::Compress => {
-                let dest = job.dest.clone().expect("compress needs a destination");
+                let Some(dest) = job.dest.clone() else {
+                    done.errors.push("Compress needs a destination".into());
+                    return done;
+                };
                 let name = job
                     .name
                     .clone()
@@ -657,7 +666,9 @@ impl Worker {
                 let (Some(url), Some(dest), Some(name)) =
                     (job.url.as_deref(), job.dest.as_deref(), job.name.as_deref())
                 else {
-                    panic!("clone needs dest, name and url");
+                    done.errors
+                        .push("Clone needs destination, name, and URL".into());
+                    return done;
                 };
                 self.clone_repo(url, dest, name, &mut done);
             }
@@ -674,6 +685,9 @@ impl Worker {
                     job.srcs.iter().partition(|p| crate::fsops::in_trash(p));
                 purge_from_trash(&trashed, &mut done);
                 for src in plain {
+                    if self.cancelled() {
+                        break;
+                    }
                     let res = match fs::symlink_metadata(src) {
                         Ok(m) if m.is_dir() => fs::remove_dir_all(src),
                         Ok(_) => fs::remove_file(src),
@@ -686,7 +700,10 @@ impl Worker {
                 done.summary = format!("Deleted {what}");
             }
             JobKind::Copy | JobKind::Move => {
-                let dest = job.dest.clone().expect("copy/move needs a destination");
+                let Some(dest) = job.dest.clone() else {
+                    done.errors.push("Copy/move needs a destination".into());
+                    return done;
+                };
                 let moved = self.transfer(job.kind, &job.srcs, &dest, &job.replace, &mut done);
                 done.undo = match job.kind {
                     JobKind::Move if !moved.is_empty() => Some(Undo::MoveBack(moved)),
@@ -777,23 +794,35 @@ impl Worker {
         let mut moved = Vec::new();
         // Same-filesystem moves are renames and need no byte counting.
         let dest_dev = fs::metadata(dest).map(|m| m.dev()).ok();
+        let dest_canon = fs::canonicalize(dest).ok();
         let mut need_copy = Vec::new();
         for src in srcs {
-            if src.is_dir() && dest.starts_with(src) {
-                done.errors
-                    .push(format!("Cannot put \"{}\" inside itself", file_name(src)));
-                continue;
+            let src_meta = fs::symlink_metadata(src).ok();
+            let is_real_dir = src_meta
+                .as_ref()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir());
+            if is_real_dir {
+                let inside_self = match (&dest_canon, fs::canonicalize(src).ok()) {
+                    (Some(d), Some(s)) => d.starts_with(&s),
+                    _ => dest.starts_with(src),
+                };
+                if inside_self {
+                    done.errors
+                        .push(format!("Cannot put \"{}\" inside itself", file_name(src)));
+                    continue;
+                }
             }
             if kind == JobKind::Move && src.parent() == Some(dest) {
                 continue; // already there
             }
-            let same_dev = fs::symlink_metadata(src)
+            let same_dev = src_meta
+                .as_ref()
                 .map(|m| Some(m.dev()) == dest_dev)
                 .unwrap_or(false);
             if kind == JobKind::Move && same_dev {
                 let landing = Landing::new(dest, src, replace);
                 match fs::rename(src, &landing.work) {
-                    Ok(()) if landing.finish(done) => {
+                    Ok(()) if landing.finish(done, Some(src)) => {
                         moved.push((src.clone(), landing.target.clone()));
                         done.created.push(landing.target);
                     }
@@ -808,11 +837,14 @@ impl Worker {
             return moved;
         }
 
-        let (mut bytes, mut files) = (0, 0);
+        let (mut bytes, mut files) = (0u64, 0u64);
         for src in &need_copy {
-            let (b, f) = measure(src);
-            bytes += b;
-            files += f;
+            if self.cancelled() {
+                return moved;
+            }
+            let (b, f) = measure(src, &self.cancel);
+            bytes = bytes.saturating_add(b);
+            files = files.saturating_add(f);
         }
         self.update(|p| {
             p.start_bytes(bytes, Instant::now());
@@ -827,13 +859,13 @@ impl Worker {
             let errors_before = done.errors.len();
             self.copy_tree(src, &landing.work, &mut done.errors);
             if self.cancelled() || done.errors.len() != errors_before {
-                landing.discard();
+                landing.discard_partial();
                 if self.cancelled() {
                     break;
                 }
                 continue;
             }
-            if !landing.finish(done) {
+            if !landing.finish(done, None) {
                 continue;
             }
             let target = landing.target;
@@ -883,6 +915,7 @@ impl Worker {
             if self.cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return Err("cancelled".into());
             }
             match child.try_wait() {
@@ -895,7 +928,12 @@ impl Worker {
                     }
                     std::thread::sleep(Duration::from_millis(30));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err(e.to_string());
+                }
             }
         };
         let err = reader.join().unwrap_or_default();
@@ -913,19 +951,31 @@ impl Worker {
 
     /// Runs `git clone`, showing its progress phase in the title.
     fn clone_repo(&mut self, url: &str, dest: &Path, name: &str, done: &mut Done) {
+        use std::os::unix::process::CommandExt;
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            done.errors.push(format!("Invalid folder name \"{name}\""));
+            return;
+        }
         let target = dest.join(name);
         if target.symlink_metadata().is_ok() {
             done.errors.push(format!("\"{name}\" already exists"));
             return;
         }
+        let tmp = unique_dest(dest, &format!(".kestrel-clone-{name}"));
         let mut child = match Command::new("git")
             .args(["clone", "--progress", "--"])
             .arg(url)
-            .arg(&target)
+            .arg(&tmp)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
         {
             Ok(c) => c,
@@ -933,6 +983,18 @@ impl Worker {
                 done.errors.push(format!("git: {e}"));
                 return;
             }
+        };
+        let kill_group = |child: &mut std::process::Child| {
+            let pid = child.id();
+            if pid > 0 && pid <= libc::pid_t::MAX as u32 {
+                // SAFETY: `child` was spawned in its own process group (`process_group(0)`),
+                // and has not been reaped yet.
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         };
         let (tx, rx) = channel::<String>();
         let mut stderr = child.stderr.take();
@@ -949,7 +1011,7 @@ impl Worker {
                             let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
                             line.clear();
                         }
-                    } else {
+                    } else if line.len() < 4096 {
                         line.push(b);
                     }
                 }
@@ -969,10 +1031,9 @@ impl Worker {
         };
         let status = loop {
             if self.cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(&mut child);
                 let _ = reader.join();
-                let _ = fs::remove_dir_all(&target);
+                remove_tree_writable(&tmp);
                 done.cancelled = true;
                 return;
             }
@@ -981,6 +1042,9 @@ impl Worker {
                 Ok(Some(status)) => break status,
                 Ok(None) => std::thread::sleep(Duration::from_millis(30)),
                 Err(e) => {
+                    kill_group(&mut child);
+                    let _ = reader.join();
+                    remove_tree_writable(&tmp);
                     done.errors.push(format!("git: {e}"));
                     return;
                 }
@@ -989,10 +1053,18 @@ impl Worker {
         let _ = reader.join();
         drain(self, &rx, &mut last);
         if status.success() {
-            done.created.push(target);
-            done.summary = format!("Cloned \"{name}\"");
+            match rename_no_replace(&tmp, &target) {
+                Ok(()) => {
+                    done.created.push(target);
+                    done.summary = format!("Cloned \"{name}\"");
+                }
+                Err(e) => {
+                    remove_tree_writable(&tmp);
+                    done.errors.push(format!("Clone failed: {e}"));
+                }
+            }
         } else {
-            let _ = fs::remove_dir_all(&target);
+            remove_tree_writable(&tmp);
             let last = last.trim().trim_start_matches("fatal: ");
             done.errors.push(if last.is_empty() {
                 "Clone failed".into()
@@ -1030,13 +1102,16 @@ impl Worker {
             }
             // Keep whatever came out of a partly readable archive, but not a cancelled one.
             if items.is_empty() || e == "cancelled" {
-                let _ = fs::remove_dir_all(&tmp);
+                remove_tree_writable(&tmp);
                 return;
             }
         }
         let placed = match items.as_slice() {
             [single] if !into_folder => {
-                let target = unique_dest(dir, &file_name(single));
+                let name = single
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("extracted"));
+                let target = unique_dest_os(dir, name);
                 fs::rename(single, &target).map(|()| {
                     let _ = fs::remove_dir(&tmp);
                     target
@@ -1065,7 +1140,7 @@ impl Worker {
         done: &mut Done,
     ) {
         let target = unique_dest(dest, name);
-        let part = dest.join(format!(".{}.part", file_name(&target)));
+        let part = unique_dest(dest, &format!(".{}.part", file_name(&target)));
         let mut cmd = std::process::Command::new("bsdtar");
         cmd.args(format.args(level)).arg("-cf").arg(&part);
         for src in srcs {
@@ -1074,13 +1149,20 @@ impl Worker {
             };
             // `-C` per item lets search results from different folders go in one archive.
             let mut entry = std::ffi::OsString::new();
-            if base.to_string_lossy().starts_with('-') {
-                entry.push("./"); // not an option
+            let first = base.as_encoded_bytes().first().copied();
+            if matches!(first, Some(b'-' | b'@')) {
+                entry.push("./"); // not an option or bsdtar @archive operand
             }
             entry.push(base);
             cmd.arg("-C").arg(parent).arg(entry);
         }
-        let total: u64 = srcs.iter().map(|s| tree_size(s)).sum();
+        let total: u64 = srcs
+            .iter()
+            .map(|s| tree_size(s, &self.cancel))
+            .fold(0u64, u64::saturating_add);
+        if self.cancelled() {
+            return;
+        }
         match self
             .run_tool(&mut cmd, total)
             .and_then(|()| fs::rename(&part, &target).map_err(|e| e.to_string()))
@@ -1150,25 +1232,44 @@ impl Worker {
                 Ok(()) => {
                     match fs::read_dir(src) {
                         Ok(rd) => {
-                            for de in rd.flatten() {
-                                self.copy_tree(&de.path(), &dst.join(de.file_name()), errors);
+                            for entry in rd {
+                                if self.cancelled() {
+                                    break;
+                                }
+                                match entry {
+                                    Ok(de) => self.copy_tree(
+                                        &de.path(),
+                                        &dst.join(de.file_name()),
+                                        errors,
+                                    ),
+                                    Err(e) => errors.push(format!("{}: {e}", src.display())),
+                                }
                             }
                         }
                         Err(e) => errors.push(format!("{}: {e}", src.display())),
                     }
-                    fs::set_permissions(dst, meta.permissions())
+                    if self.cancelled() {
+                        Ok(())
+                    } else {
+                        fs::set_permissions(dst, meta.permissions())
+                    }
                 }
                 Err(e) => Err(e),
             }
-        } else {
+        } else if meta.file_type().is_file() {
             let name = file_name(src);
             self.update(|p| p.current = name);
             let r = self.copy_file(src, dst, &meta);
             self.update(|p| p.files_done += 1);
             r
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot copy special file (FIFO, socket, or device)",
+            ))
         };
         if let Err(e) = res
-            && e.kind() != io::ErrorKind::Interrupted
+            && !(self.cancelled() && e.kind() == io::ErrorKind::Interrupted)
         {
             errors.push(format!("{}: {e}", src.display()));
         }
@@ -1200,21 +1301,39 @@ impl Worker {
     /// about ten times slower. Bytes show up as the destination grows.
     fn copy_file_gvfs(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
         let mut child = Command::new("gio")
-            .arg("copy")
+            .args(["copy", "--"])
             .arg(src)
             .arg(dst)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
+        let mut stderr = child.stderr.take();
+        let reader = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(e) = stderr.as_mut() {
+                let _ = e.read_to_string(&mut s);
+            }
+            s
+        });
         let mut seen = 0;
         let status = loop {
             if self.cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 let _ = fs::remove_file(dst);
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let status = child.try_wait()?;
+            let status = match child.try_wait() {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    let _ = fs::remove_file(dst);
+                    return Err(e);
+                }
+            };
             let len = fs::metadata(dst).map(|m| m.len()).unwrap_or(seen);
             self.update(|p| p.bytes_done += len.saturating_sub(seen));
             seen = seen.max(len);
@@ -1223,12 +1342,9 @@ impl Worker {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        let err = reader.join().unwrap_or_default();
         if status.success() {
             return Ok(());
-        }
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
         }
         let _ = fs::remove_file(dst);
         let line = err.lines().next().unwrap_or("gio copy failed");
@@ -1262,6 +1378,9 @@ impl Worker {
                 };
                 if r < 0 {
                     let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     match err.raw_os_error() {
                         Some(
                             libc::EXDEV
@@ -1281,7 +1400,11 @@ impl Worker {
                 if buf.is_empty() {
                     buf = vec![0u8; 1024 * 1024];
                 }
-                let n = input.read(&mut buf)?;
+                let n = match input.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
                 output.write_all(&buf[..n])?;
                 n
             };
@@ -1294,19 +1417,25 @@ impl Worker {
 }
 
 /// Total bytes and file count under `path` (not following symlinks).
-fn measure(path: &Path) -> (u64, u64) {
+fn measure(path: &Path, cancel: &AtomicBool) -> (u64, u64) {
+    if cancel.load(Ordering::Relaxed) {
+        return (0, 0);
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return (0, 0);
     };
     if !meta.is_dir() {
         return (meta.len(), 1);
     }
-    let mut total = (0, 0);
+    let mut total = (0u64, 0u64);
     if let Ok(rd) = fs::read_dir(path) {
         for de in rd.flatten() {
-            let (b, f) = measure(&de.path());
-            total.0 += b;
-            total.1 += f;
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let (b, f) = measure(&de.path(), cancel);
+            total.0 = total.0.saturating_add(b);
+            total.1 = total.1.saturating_add(f);
         }
     }
     total
@@ -1336,18 +1465,96 @@ pub fn file_name(p: &Path) -> String {
 
 /// `dir/name`, or `dir/name (2).ext`, `dir/name (3).ext`… if taken.
 pub fn unique_dest(dir: &Path, name: &str) -> PathBuf {
+    unique_dest_os(dir, std::ffi::OsStr::new(name))
+}
+
+/// Byte-preserving version of `unique_dest` for non-UTF-8 filenames.
+fn unique_dest_os(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let first = dir.join(name);
     if fs::symlink_metadata(&first).is_err() {
         return first;
     }
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
+    let bytes = name.as_bytes();
+    let (stem, ext) = match bytes.iter().rposition(|&b| b == b'.') {
+        Some(i) if i > 0 => (&bytes[..i], &bytes[i..]),
+        _ => (bytes, &[][..]),
     };
-    (2..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+    (2u64..)
+        .map(|n| {
+            let mut out = Vec::with_capacity(bytes.len() + 16);
+            out.extend_from_slice(stem);
+            out.extend_from_slice(format!(" ({n})").as_bytes());
+            out.extend_from_slice(ext);
+            dir.join(std::ffi::OsString::from_vec(out))
+        })
         .find(|p| fs::symlink_metadata(p).is_err())
         .expect("some free name")
+}
+
+/// Renames `from` to `to` without overwriting an existing `to`, falling back on filesystems
+/// that do not support `RENAME_NOREPLACE`.
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_from = std::ffi::CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let c_to = std::ffi::CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    // SAFETY: both C strings are NUL-terminated and live for the duration of the syscall.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_from.as_ptr(),
+            libc::AT_FDCWD,
+            c_to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "already exists",
+            ));
+        }
+        return fs::rename(from, to);
+    }
+    Err(err)
+}
+
+/// Removes a file or directory tree, making read-only directories writable first so cleanup
+/// succeeds on partial copies or read-only archives.
+fn remove_tree_writable(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    if fs::remove_dir_all(path).is_ok() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for de in rd.flatten() {
+                if de.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(de.path());
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(path);
 }
 
 /// Where a transferred item lands. When replacing, the item is first put under a
@@ -1361,13 +1568,26 @@ struct Landing {
 
 impl Landing {
     fn new(dest: &Path, src: &Path, replace: &HashSet<PathBuf>) -> Self {
-        let name = file_name(src);
-        let target = dest.join(&name);
+        let raw_name = src.file_name();
+        let target = match raw_name {
+            Some(n) => dest.join(n),
+            None => dest.join(file_name(src)),
+        };
         if replace.contains(src) && target != src && fs::symlink_metadata(&target).is_ok() {
-            let work = unique_dest(dest, &format!(".{name}.replacing"));
+            let mut tmp_name = std::ffi::OsString::from(".");
+            if let Some(n) = raw_name {
+                tmp_name.push(n);
+            } else {
+                tmp_name.push(file_name(src));
+            }
+            tmp_name.push(".replacing");
+            let work = unique_dest_os(dest, &tmp_name);
             return Self { target, work };
         }
-        let target = unique_dest(dest, &name);
+        let target = match raw_name {
+            Some(n) => unique_dest_os(dest, n),
+            None => unique_dest(dest, &file_name(src)),
+        };
         Self {
             work: target.clone(),
             target,
@@ -1379,16 +1599,30 @@ impl Landing {
     }
 
     /// Swaps the finished `work` item in for the old `target`, which goes to the trash.
+    /// When `rollback_src` is `Some(orig)` (a same-device move where `work` is the only copy),
+    /// a failure restores `work` back to `orig` instead of deleting it.
     /// Returns whether `target` now holds the new item.
-    fn finish(&self, done: &mut Done) -> bool {
+    fn finish(&self, done: &mut Done, rollback_src: Option<&Path>) -> bool {
         if !self.replacing() {
             return true;
         }
         let name = file_name(&self.target);
         if let Err(e) = trash::delete(&self.target) {
-            done.errors
-                .push(format!("Could not replace \"{name}\": {e}"));
-            self.discard();
+            if let Some(orig) = rollback_src {
+                if let Err(re) = fs::rename(&self.work, orig) {
+                    done.errors.push(format!(
+                        "Could not replace \"{name}\": {e} (and could not restore source: {re}; item is at {})",
+                        self.work.display()
+                    ));
+                } else {
+                    done.errors
+                        .push(format!("Could not replace \"{name}\": {e}"));
+                }
+            } else {
+                done.errors
+                    .push(format!("Could not replace \"{name}\": {e}"));
+                self.discard_partial();
+            }
             return false;
         }
         // Remember the trashed item so undo can bring it back.
@@ -1412,14 +1646,9 @@ impl Landing {
         true
     }
 
-    /// Removes the temporary item after a failure.
-    fn discard(&self) {
-        if self.replacing() {
-            let _ = match fs::symlink_metadata(&self.work) {
-                Ok(m) if m.is_dir() => fs::remove_dir_all(&self.work),
-                _ => fs::remove_file(&self.work),
-            };
-        }
+    /// Removes a newly created partial/temporary item after a copy failure or cancellation.
+    fn discard_partial(&self) {
+        remove_tree_writable(&self.work);
     }
 }
 
@@ -1470,10 +1699,17 @@ fn read_chars(path: &str) -> Option<u64> {
 }
 
 /// Total size of the files under `path` (not following symlinks).
-fn tree_size(path: &Path) -> u64 {
+fn tree_size(path: &Path, cancel: &AtomicBool) -> u64 {
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => fs::read_dir(path)
-            .map(|rd| rd.flatten().map(|d| tree_size(&d.path())).sum())
+            .map(|rd| {
+                rd.flatten()
+                    .map(|d| tree_size(&d.path(), cancel))
+                    .fold(0u64, u64::saturating_add)
+            })
             .unwrap_or(0),
         Ok(m) => m.len(),
         Err(_) => 0,
@@ -1483,10 +1719,13 @@ fn tree_size(path: &Path) -> u64 {
 /// "photos.tar.gz" → "photos".
 fn archive_stem(path: &Path) -> String {
     let name = file_name(path);
-    let lower = name.to_lowercase();
+    let bytes = name.as_bytes();
     ARCHIVE_EXTS
         .iter()
-        .find(|ext| lower.len() > ext.len() && lower.ends_with(*ext))
+        .find(|ext| {
+            bytes.len() > ext.len()
+                && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+        })
         .map(|ext| name[..name.len() - ext.len()].to_string())
         .unwrap_or(name)
 }
@@ -1512,14 +1751,28 @@ pub fn zip_name(srcs: &[PathBuf]) -> String {
 /// The trash entries for items inside the trash folder (the entry is named after its info file).
 fn trash_entries(paths: &[&PathBuf]) -> Result<Vec<trash::TrashItem>, String> {
     let info = crate::fsops::trash_dir().with_file_name("info");
-    let ids: Vec<PathBuf> = paths
+    let ids: Vec<(PathBuf, std::ffi::OsString)> = paths
         .iter()
-        .map(|p| info.join(format!("{}.trashinfo", file_name(p))))
+        .filter_map(|p| {
+            let mut info_name = p.file_name()?.to_os_string();
+            info_name.push(".trashinfo");
+            let exact = p
+                .parent()
+                .and_then(|files_dir| files_dir.parent())
+                .map(|trash_root| trash_root.join("info").join(&info_name))
+                .unwrap_or_else(|| info.join(&info_name));
+            Some((exact, info_name))
+        })
         .collect();
     let items = trash::os_limited::list().map_err(|e| format!("Can't read the trash: {e}"))?;
     Ok(items
         .into_iter()
-        .filter(|i| ids.iter().any(|id| id.as_os_str() == i.id))
+        .filter(|i| {
+            let id_path = Path::new(&i.id);
+            ids.iter().any(|(exact, info_name)| {
+                exact.as_os_str() == i.id || id_path.file_name() == Some(info_name.as_os_str())
+            })
+        })
         .collect())
 }
 

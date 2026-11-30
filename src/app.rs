@@ -1097,13 +1097,15 @@ impl App {
                 tab.entries = msg.batch;
                 tab.view.clear();
                 tab.apply_view(sizes, hidden);
-                if !tab.search.as_ref().unwrap().follow_best {
+                if tab.search.as_ref().is_some_and(|s| s.follow_best) && tab.marked.is_empty() {
+                    tab.select_best_match();
+                } else {
                     tab.restore_selection(kept.0, kept.1);
                 }
             } else {
                 tab.entries.extend(msg.batch);
+                searched.insert(msg.tab_id);
             }
-            searched.insert(msg.tab_id);
         }
         if !searched.is_empty() {
             let (sizes, hidden) = (&self.sizes, self.show_hidden);
@@ -1193,8 +1195,10 @@ impl App {
                     next_wake = Some(next_wake.map_or(at, |w| w.min(at)));
                 }
             }
-            if let Some(at) = tab.search.as_ref().and_then(|s| s.restart_at) {
-                if at <= now && tab.id == active_id {
+            if let Some(at) = tab.search.as_ref().and_then(|s| s.restart_at)
+                && tab.id == active_id
+            {
+                if at <= now {
                     search_due = true;
                 } else {
                     next_wake = Some(next_wake.map_or(at, |w| w.min(at)));
@@ -1238,6 +1242,9 @@ impl App {
         self.sync_sizes(now);
 
         self.toasts.retain(|t| t.until > now);
+        if let Some(next_toast) = self.toasts.iter().map(|t| t.until).min() {
+            ctx.request_repaint_after(next_toast.saturating_duration_since(now));
+        }
         if self.ops.queued.load(Ordering::Relaxed) > 0 {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1464,22 +1471,26 @@ impl App {
         if c.current < c.pending.len() {
             self.dialog = Some(Dialog::Conflicts(c));
         } else {
+            if c.job.kind == JobKind::Move
+                && self.clip.as_ref().is_some_and(|cl| cl.op == ClipOp::Cut)
+            {
+                self.clip = None;
+            }
             self.ops.submit(c.job);
         }
     }
 
     fn paste_internal(&mut self, dest: PathBuf) {
-        let Some(clip) = self.clip.take() else {
+        let Some(clip) = self.clip.as_ref() else {
             return;
         };
-        if clip.op == ClipOp::Copy {
-            self.clip = Some(Clip {
-                paths: clip.paths.clone(),
-                op: ClipOp::Copy,
-                text: clip.text,
-            });
+        let (op, paths) = (clip.op, clip.paths.clone());
+        let had_dialog = self.dialog.is_some();
+        self.submit_transfer(Job::new(op.job_kind(), paths, Some(dest)));
+        // Clear a Cut clipboard only when the move was submitted immediately (not deferred to Conflicts).
+        if op == ClipOp::Cut && (had_dialog || !matches!(self.dialog, Some(Dialog::Conflicts(_)))) {
+            self.clip = None;
         }
-        self.submit_transfer(Job::new(clip.op.job_kind(), clip.paths, Some(dest)));
     }
 
     /// Computes checksums of `path` in the background.
@@ -1500,6 +1511,10 @@ impl App {
 
     fn edit_permissions(&mut self) {
         let paths = self.tab().targets();
+        self.edit_permissions_for(paths);
+    }
+
+    fn edit_permissions_for(&mut self, paths: Vec<PathBuf>) {
         let Some(first) = paths.first() else { return };
         let Some(meta) = std::fs::metadata(first).ok() else {
             return self.toast_error("Can't read the permissions");
@@ -1598,7 +1613,7 @@ impl App {
             match wl.read_clipboard() {
                 crate::wl_dnd::ClipRead::Ours => {}
                 crate::wl_dnd::ClipRead::Files { paths, op } => {
-                    self.ops.submit(Job::new(op.job_kind(), paths, Some(dest)));
+                    self.submit_transfer(Job::new(op.job_kind(), paths, Some(dest)));
                     return;
                 }
                 crate::wl_dnd::ClipRead::Image(mime) => {
@@ -1955,8 +1970,14 @@ impl App {
             Cmd::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
                 self.refilter_all();
+                let now = Instant::now();
+                for tab in self.panes.iter_mut().flat_map(|p| &mut p.tabs) {
+                    if let Some(s) = &mut tab.search {
+                        s.restart_at = Some(now);
+                    }
+                }
                 if self.tab().search.is_some() {
-                    self.refresh();
+                    self.restart_search();
                 }
             }
             Cmd::TogglePreview => self.show_preview = !self.show_preview,
@@ -2435,9 +2456,15 @@ impl App {
             return; // they handle their own keys
         }
         if self.picker.is_some() {
-            if ctx.input_mut(|i| take(i, Modifiers::NONE, Key::Escape)) {
+            if !ctx.text_edit_focused()
+                && self.path_edit.is_none()
+                && self.tab().search.is_none()
+                && ctx.input_mut(|i| take(i, Modifiers::NONE, Key::Escape))
+            {
                 if !self.tab().filter.is_empty() {
                     self.apply(Action::ClearFilter);
+                } else if !self.tab().marked.is_empty() {
+                    self.tab_mut().marked.clear();
                 } else {
                     self.apply(Action::PickCancel);
                 }
@@ -2801,12 +2828,23 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(p) = &self.picker {
             use std::io::Write;
+            use std::os::unix::ffi::OsStrExt;
             let mut out = std::io::stdout().lock();
-            for path in &p.chosen {
-                let _ = writeln!(out, "{}", path.display());
-            }
-            if !p.chosen.is_empty() && p.req.filters.len() > 1 {
-                let _ = writeln!(out, "#filter {}", p.filter_index);
+            if p.req.nul {
+                for path in &p.chosen {
+                    let _ = out.write_all(path.as_os_str().as_bytes());
+                    let _ = out.write_all(&[0]);
+                }
+                if !p.chosen.is_empty() && !p.req.filters.is_empty() {
+                    let _ = write!(out, "#filter {}\0", p.filter_index);
+                }
+            } else {
+                for path in &p.chosen {
+                    let _ = writeln!(out, "{}", path.display());
+                }
+                if !p.chosen.is_empty() && !p.req.filters.is_empty() {
+                    let _ = writeln!(out, "#filter {}", p.filter_index);
+                }
             }
             let _ = out.flush();
         }

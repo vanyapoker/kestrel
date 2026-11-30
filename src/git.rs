@@ -65,7 +65,11 @@ pub fn folder_marks(dir: &Path) -> Option<Marks> {
             .filter(|o| o.status.success())
     };
     let prefix = run(&["rev-parse", "--show-prefix"])?;
-    let prefix = prefix.stdout.strip_suffix(b"\n").unwrap_or(&prefix.stdout).to_vec();
+    let prefix = prefix
+        .stdout
+        .strip_suffix(b"\n")
+        .unwrap_or(&prefix.stdout)
+        .to_vec();
     let status = run(&[
         "status",
         "--porcelain=v1",

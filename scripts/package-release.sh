@@ -9,7 +9,7 @@ if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
     exit 1
 fi
 
-version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
 package="kestrel-$version-linux-x86_64"
 output_dir="$repo_dir/target/releases"
 cargo build --release --locked --target-dir "$repo_dir/target"

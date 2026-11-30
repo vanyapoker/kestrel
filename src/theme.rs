@@ -91,6 +91,7 @@ impl Palette {
         let mut map = std::collections::HashMap::new();
         let mut dark = true;
         for line in toml.lines() {
+            let line = strip_toml_comment(line);
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
@@ -153,6 +154,20 @@ impl Palette {
     }
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote = None;
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' => return &line[..i],
+            None => {}
+        }
+    }
+    line
+}
+
 fn parse_hex(v: &str) -> Option<Color32> {
     let h = v.strip_prefix('#')?;
     if h.len() != 6 {
@@ -174,12 +189,29 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The current palette. Cheap enough to call per widget.
 pub fn pal() -> &'static Palette {
     let p = PALETTE.load(Ordering::Acquire);
-    if p.is_null() {
-        set_palette(Palette::builtin());
-        return pal();
+    if !p.is_null() {
+        // SAFETY: palettes are leaked on install and never freed, so the pointer stays valid.
+        return unsafe { &*p };
     }
-    // SAFETY: palettes are leaked on install and never freed, so the pointer stays valid.
-    unsafe { &*p }
+    let fresh = Box::into_raw(Box::new(Palette::builtin()));
+    match PALETTE.compare_exchange(
+        std::ptr::null_mut(),
+        fresh,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: `fresh` was just installed and is never freed.
+            unsafe { &*fresh }
+        }
+        Err(existing) => {
+            // SAFETY: `fresh` was never shared, so reclaiming it is safe.
+            drop(unsafe { Box::from_raw(fresh) });
+            // SAFETY: `existing` is a leaked palette installed by another thread.
+            unsafe { &*existing }
+        }
+    }
 }
 
 /// Bumps on every palette change, so caches of themed output can tell they are stale.
@@ -280,8 +312,9 @@ pub fn apply(ctx: &egui::Context) {
     add("ui", FontFamily::Proportional, UI_FONTS);
     add("mono", FontFamily::Monospace, MONO_FONTS);
     ctx.set_fonts(fonts);
-    reload(ctx);
-    apply_visuals(ctx);
+    if !reload(ctx) {
+        apply_visuals(ctx);
+    }
 }
 
 fn apply_visuals(ctx: &egui::Context) {

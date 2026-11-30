@@ -88,7 +88,7 @@ impl App {
         if let Some((_, p)) = self.folder_rects.iter().find(|(r, _)| r.contains(pos)) {
             return Some((p.clone(), pane));
         }
-        let tab = self.tab_in(pane);
+        let tab = self.tab_in_pane(pane);
         tab.search.is_none().then(|| (tab.path.clone(), pane))
     }
 
@@ -259,9 +259,12 @@ impl App {
                     });
                 });
             });
-        ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new("drag_card_size"), shown.response.rect.size())
-        });
-        ctx.request_repaint();
+        let prev_size: Option<egui::Vec2> =
+            ctx.data(|d| d.get_temp(egui::Id::new("drag_card_size")));
+        let new_size = shown.response.rect.size();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("drag_card_size"), new_size));
+        if prev_size != Some(new_size) {
+            ctx.request_repaint();
+        }
     }
 }

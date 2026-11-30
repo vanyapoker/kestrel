@@ -8,7 +8,7 @@ pub(super) struct GitListing {
     pub(super) marks: Option<Arc<crate::git::Marks>>,
 }
 
-/// Computes git status for `tab` on a thread; coalesces runs per listing.
+/// Computes git status for `tab` on a bounded worker pool; coalesces runs per listing.
 pub(super) fn start_git(
     tab: &Tab,
     inflight: &mut HashMap<u64, bool>,
@@ -19,19 +19,84 @@ pub(super) fn start_git(
         *again = true;
         return;
     }
-    inflight.insert(tab.listing_id, false);
-    let (listing_id, generation, path) = (tab.listing_id, tab.generation, tab.path.clone());
-    let (tx, ctx) = (tx.clone(), ctx.clone());
-    std::thread::spawn(move || {
-        let marks = crate::git::folder_marks(&path).map(Arc::new);
+    // Fast path: skip spawning git when the folder is not inside any git repository.
+    if crate::git::repo_root(&tab.path).is_none() {
         let _ = tx.send(GitListing {
-            listing_id,
-            generation,
-            path,
-            marks,
+            listing_id: tab.listing_id,
+            generation: tab.generation,
+            path: tab.path.clone(),
+            marks: None,
         });
-        ctx.request_repaint();
-    });
+        return;
+    }
+    inflight.insert(tab.listing_id, false);
+    let job = GitJob {
+        listing_id: tab.listing_id,
+        generation: tab.generation,
+        path: tab.path.clone(),
+        tx: tx.clone(),
+        ctx: ctx.clone(),
+    };
+    git_pool().submit(job);
+}
+
+struct GitJob {
+    listing_id: u64,
+    generation: u64,
+    path: PathBuf,
+    tx: Sender<GitListing>,
+    ctx: egui::Context,
+}
+
+struct GitPool {
+    queue: std::sync::Mutex<Vec<GitJob>>,
+    ready: std::sync::Condvar,
+}
+
+impl GitPool {
+    fn submit(&self, job: GitJob) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|j| j.listing_id != job.listing_id);
+        q.push(job);
+        self.ready.notify_one();
+    }
+}
+
+fn git_pool() -> &'static Arc<GitPool> {
+    static POOL: std::sync::OnceLock<Arc<GitPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(GitPool {
+            queue: std::sync::Mutex::new(Vec::new()),
+            ready: std::sync::Condvar::new(),
+        });
+        for i in 0..2 {
+            let p = pool.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("git-status-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(j) = q.pop() {
+                                    break j;
+                                }
+                                q = p.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let marks = crate::git::folder_marks(&job.path).map(Arc::new);
+                        let _ = job.tx.send(GitListing {
+                            listing_id: job.listing_id,
+                            generation: job.generation,
+                            path: job.path,
+                            marks,
+                        });
+                        job.ctx.request_repaint();
+                    }
+                });
+        }
+        pool
+    })
 }
 
 impl App {
@@ -86,10 +151,16 @@ impl App {
             self.toast_error("lazygit is not installed");
             return;
         }
+        let guarded;
         let mut args: Vec<&std::ffi::OsStr> = vec!["lazygit".as_ref()];
         if let Some(f) = filter {
             args.push("-f".as_ref());
-            args.push(f.as_os_str());
+            if f.as_os_str().as_encoded_bytes().starts_with(b"-") {
+                guarded = Path::new(".").join(f);
+                args.push(guarded.as_os_str());
+            } else {
+                args.push(f.as_os_str());
+            }
         }
         self.spawn_in_terminal(root, &args);
     }

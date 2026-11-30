@@ -128,30 +128,38 @@ pub fn dir_size(
 ) -> Option<Usage> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    walk(libc::AT_FDCWD, &name, path, dev, cancel, cached, completed)
+    walk(&name, path, dev, 0, cancel, cached, completed)
 }
 
-/// Opens folders relative to their parent and stats files relative to their
-/// folder, so the kernel never resolves a full path.
+/// Walks a folder, closing its fd before recursing in parallel into subdirectories.
 fn walk(
-    parent: libc::c_int,
     name: &CStr,
     path: &Path,
     dev: u64,
+    depth: usize,
     cancel: &AtomicBool,
     cached: &(impl Fn(&Path) -> Option<Usage> + Sync),
     completed: &(impl Fn(&Path, &Usage) + Sync),
 ) -> Option<Usage> {
     use std::os::unix::ffi::OsStrExt;
+    const MAX_DEPTH: usize = 512;
     if cancel.load(Ordering::Relaxed) {
         return None;
+    }
+    if depth >= MAX_DEPTH {
+        return Some(Usage::default());
     }
     if let Some(usage) = cached(path) {
         return Some(usage);
     }
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: `name` is NUL-terminated and `parent` is an open folder or AT_FDCWD.
-    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+    // SAFETY: `name` is NUL-terminated.
+    let fd = unsafe { libc::openat(libc::AT_FDCWD, name.as_ptr(), flags) };
+    let open_err = if fd < 0 {
+        std::io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
     let dirp = if fd < 0 {
         std::ptr::null_mut()
     } else {
@@ -172,7 +180,7 @@ fn walk(
         dirp
     };
     if dirp.is_null() {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || matches!(open_err, Some(libc::EMFILE | libc::ENFILE)) {
             return None;
         }
         let usage = Usage::default();
@@ -213,7 +221,7 @@ fn walk(
         match st.st_mode & libc::S_IFMT {
             libc::S_IFDIR => subdirs.push(name.to_owned()),
             libc::S_IFREG => {
-                let size = st.st_size as u64;
+                let size = u64::try_from(st.st_size).unwrap_or(0);
                 let link = Link {
                     ino: st.st_ino,
                     size,
@@ -221,22 +229,26 @@ fn walk(
                     nlink: st.st_nlink,
                 };
                 if st.st_nlink < 2 || add_link(&mut links, link) {
-                    total += size;
+                    total = total.saturating_add(size);
                 }
             }
             _ => {}
         }
     }
+    // Close the directory fd before recursing in parallel so deep/wide trees can't hit EMFILE.
+    drop(dir);
     let children: Option<Vec<Usage>> = subdirs
         .par_iter()
         .map(|n| {
             let child = path.join(std::ffi::OsStr::from_bytes(n.to_bytes()));
-            walk(fd, n, &child, dev, cancel, cached, completed)
+            let Ok(cpath) = std::ffi::CString::new(child.as_os_str().as_bytes()) else {
+                return Some(Usage::default());
+            };
+            walk(&cpath, &child, dev, depth + 1, cancel, cached, completed)
         })
         .collect();
-    drop(dir);
     for child in children? {
-        total += child.size;
+        total = total.saturating_add(child.size);
         for &link in child.open.iter() {
             if !add_link(&mut links, link) {
                 total = total.saturating_sub(link.size);
@@ -264,8 +276,15 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    let bs = st.f_frsize as u64;
-    Some((st.f_bavail as u64 * bs, st.f_blocks as u64 * bs))
+    let bs = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    Some((
+        (st.f_bavail as u64).saturating_mul(bs),
+        (st.f_blocks as u64).saturating_mul(bs),
+    ))
 }
 
 pub struct Places {
@@ -437,7 +456,7 @@ fn add_bookmark_in(file: &Path, path: &Path) -> std::io::Result<bool> {
     }
     out.push_str(&crate::wl_dnd::file_uri(path));
     out.push('\n');
-    fs::write(file, out)?;
+    crate::session::save_bytes(file, out.as_bytes())?;
     Ok(true)
 }
 
@@ -455,7 +474,7 @@ fn remove_bookmark_in(file: &Path, path: &Path) -> std::io::Result<bool> {
     if !out.is_empty() {
         out.push('\n');
     }
-    fs::write(file, out)?;
+    crate::session::save_bytes(file, out.as_bytes())?;
     Ok(true)
 }
 

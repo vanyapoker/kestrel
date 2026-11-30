@@ -28,42 +28,126 @@ pub struct Request {
     pub parent: String,
     /// Application id of the caller.
     pub app: String,
+    /// When set, print NUL-delimited raw path bytes on stdout (used by `--portal`).
+    pub nul: bool,
 }
 
 /// Parses `--pick KIND [--multiple] [--title T] [--dir D] [--name N]`.
+#[cfg(test)]
 pub fn parse_args(args: &[String]) -> Option<Request> {
+    let os: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+    parse_args_os(&os)
+}
+
+/// Parses `--pick` arguments in a single sequential pass, preserving non-UTF-8 `--dir` paths.
+pub fn parse_args_os(args: &[std::ffi::OsString]) -> Option<Request> {
     let at = args.iter().position(|a| a == "--pick")?;
-    let kind = match args.get(at + 1)?.as_str() {
+    let kind = match args.get(at + 1)?.to_str()? {
         "open" => Kind::Open,
         "folder" => Kind::Folder,
         "save" => Kind::Save,
         _ => return None,
     };
-    let value = |flag: &str| {
-        args.iter()
-            .position(|a| a == flag)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
-    let filters = value("--filters")
+    let mut multiple = false;
+    let mut nul = false;
+    let mut title = String::new();
+    let mut accept_label = String::new();
+    let mut dir: Option<PathBuf> = None;
+    let mut name = String::new();
+    let mut filters_raw: Option<String> = None;
+    let mut filter_index_raw: Option<String> = None;
+    let mut parent = String::new();
+    let mut app = String::new();
+
+    let mut i = at + 2;
+    while i < args.len() {
+        let Some(flag) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        match flag {
+            "--multiple" => {
+                multiple = true;
+                i += 1;
+            }
+            "--nul" => {
+                nul = true;
+                i += 1;
+            }
+            "--title" => {
+                if let Some(v) = args.get(i + 1) {
+                    title = v.to_string_lossy().into_owned();
+                }
+                i += 2;
+            }
+            "--accept-label" => {
+                if let Some(v) = args.get(i + 1) {
+                    accept_label = v.to_string_lossy().into_owned();
+                }
+                i += 2;
+            }
+            "--dir" => {
+                if let Some(v) = args.get(i + 1) {
+                    let p = PathBuf::from(v);
+                    if p.is_dir() {
+                        dir = Some(p);
+                    }
+                }
+                i += 2;
+            }
+            "--name" => {
+                if let Some(v) = args.get(i + 1) {
+                    name = v.to_string_lossy().into_owned();
+                }
+                i += 2;
+            }
+            "--filters" => {
+                if let Some(v) = args.get(i + 1) {
+                    filters_raw = Some(v.to_string_lossy().into_owned());
+                }
+                i += 2;
+            }
+            "--filter-index" => {
+                if let Some(v) = args.get(i + 1) {
+                    filter_index_raw = Some(v.to_string_lossy().into_owned());
+                }
+                i += 2;
+            }
+            "--parent" => {
+                if let Some(v) = args.get(i + 1) {
+                    parent = v.to_string_lossy().into_owned();
+                }
+                i += 2;
+            }
+            "--app" => {
+                if let Some(v) = args.get(i + 1) {
+                    app = v.to_string_lossy().into_owned();
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let filters = filters_raw
         .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
         .map(|v| v.iter().filter_map(filter_from_json).collect::<Vec<_>>())
         .unwrap_or_default();
-    let filter_index = value("--filter-index")
+    let filter_index = filter_index_raw
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0)
         .min(filters.len().saturating_sub(1));
     Some(Request {
         kind,
-        multiple: args.iter().any(|a| a == "--multiple"),
-        title: value("--title").unwrap_or_default(),
-        accept_label: value("--accept-label").unwrap_or_default(),
-        dir: value("--dir").map(PathBuf::from).filter(|p| p.is_dir()),
-        name: value("--name").unwrap_or_default(),
+        multiple,
+        title,
+        accept_label,
+        dir,
+        name,
         filters,
         filter_index,
-        parent: value("--parent").unwrap_or_default(),
-        app: value("--app").unwrap_or_default(),
+        parent,
+        app,
+        nul,
     })
 }
 
@@ -75,7 +159,10 @@ fn filter_from_json(v: &serde_json::Value) -> Option<Filter> {
         .iter()
         .filter_map(|r| {
             let r = r.as_array()?;
-            Some((u32::try_from(r.first()?.as_u64()?).ok()?, r.get(1)?.as_str()?.to_owned()))
+            Some((
+                u32::try_from(r.first()?.as_u64()?).ok()?,
+                r.get(1)?.as_str()?.to_owned(),
+            ))
         })
         .collect();
     Some(Filter { name, rules })
@@ -116,26 +203,45 @@ pub fn allows(name: &str, is_dir: bool) -> bool {
 }
 
 /// Case-sensitive shell glob: `*`, `?`, `[abc]`, `[a-z]`, `[!x]`, `[^x]`.
+/// Runs in O(|pattern| * |name|) time without exponential backtracking.
 pub fn glob_match(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
-    glob_at(&p, &n)
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ni = ni;
+            pi += 1;
+        } else if let Some(next_pi) = match_atom(&p, pi, n[ni]) {
+            pi = next_pi;
+            ni += 1;
+        } else if let Some(sp) = star_pi {
+            star_ni += 1;
+            ni = star_ni;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
-fn glob_at(p: &[char], n: &[char]) -> bool {
-    match p.first() {
-        None => n.is_empty(),
-        Some('*') => (0..=n.len()).any(|i| glob_at(&p[1..], &n[i..])),
-        Some('?') => !n.is_empty() && glob_at(&p[1..], &n[1..]),
-        Some('[') => {
-            let Some((&c, rest)) = n.split_first() else {
-                return false;
-            };
-            let neg = matches!(p.get(1), Some('!' | '^'));
-            let start = if neg { 2 } else { 1 };
+fn match_atom(p: &[char], pi: usize, c: char) -> Option<usize> {
+    let ch = *p.get(pi)?;
+    match ch {
+        '?' => Some(pi + 1),
+        '[' => {
+            let neg = matches!(p.get(pi + 1), Some('!' | '^'));
+            let start = if neg { pi + 2 } else { pi + 1 };
             // A `]` directly after the opener is a member, not the closer.
             let Some(end) = (start + 1..p.len()).find(|&i| p[i] == ']') else {
-                return c == '[' && glob_at(&p[1..], rest);
+                return (c == '[').then_some(pi + 1);
             };
             let set = &p[start..end];
             let mut hit = false;
@@ -149,9 +255,9 @@ fn glob_at(p: &[char], n: &[char]) -> bool {
                     i += 1;
                 }
             }
-            hit != neg && glob_at(&p[end + 1..], rest)
+            (hit != neg).then_some(end + 1)
         }
-        Some(&c) => n.first() == Some(&c) && glob_at(&p[1..], &n[1..]),
+        lit => (lit == c).then_some(pi + 1),
     }
 }
 
@@ -229,6 +335,9 @@ impl Request {
         if self.multiple {
             args.push("--multiple".into());
         }
+        if self.nul {
+            args.push("--nul".into());
+        }
         let mut opt = |flag: &str, v: String| {
             if !v.is_empty() {
                 args.push(flag.into());
@@ -298,17 +407,7 @@ impl Request {
 
 /// `file://` URI for an absolute path.
 pub fn uri(path: &std::path::Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let mut out = String::from("file://");
-    for &b in path.as_os_str().as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    crate::util::file_uri(path)
 }
 
 #[cfg(test)]
@@ -337,6 +436,7 @@ mod tests {
             filter_index: 1,
             parent: "wayland:abc".into(),
             app: "firefox".into(),
+            nul: false,
         };
         let back = parse_args(&req.to_args()).unwrap();
         assert_eq!(back.filters, req.filters);
@@ -377,5 +477,29 @@ mod tests {
             uri(std::path::Path::new("/tmp/a b/é#.txt")),
             "file:///tmp/a%20b/%C3%A9%23.txt"
         );
+    }
+
+    #[test]
+    fn glob_does_not_backtrack_exponentially() {
+        let name = "a".repeat(60);
+        assert!(!glob_match("*a*a*a*a*a*a*a*a*a*a*b", &name));
+        assert!(glob_match("*a*a*a*a*a*a*a*a*a*a*", &name));
+    }
+
+    #[test]
+    fn flag_like_values_are_not_parsed_as_flags() {
+        let req = parse_args(&[
+            "--pick".into(),
+            "open".into(),
+            "--title".into(),
+            "--multiple".into(),
+            "--name".into(),
+            "--nul".into(),
+        ])
+        .unwrap();
+        assert_eq!(req.title, "--multiple");
+        assert_eq!(req.name, "--nul");
+        assert!(!req.multiple);
+        assert!(!req.nul);
     }
 }

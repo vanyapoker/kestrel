@@ -9,7 +9,8 @@ use eframe::egui::{
 use std::path::PathBuf;
 
 use super::{
-    INSPECTOR_TILE, NameLook, paint_tile, preview_archive, preview_code_cached, preview_image, preview_table,
+    INSPECTOR_TILE, NameLook, paint_tile, preview_archive, preview_code_cached, preview_image,
+    preview_table,
 };
 
 impl App {
@@ -402,7 +403,11 @@ impl App {
             self.start_checksums(e.path.clone(), e.modified);
         }
         if edit_permissions {
-            self.edit_permissions();
+            if self.inspector.len() > 1 {
+                self.edit_permissions_for(vec![e.path.clone()]);
+            } else {
+                self.edit_permissions();
+            }
         }
         if let Some(entry) = inspect {
             self.inspector.push(entry);

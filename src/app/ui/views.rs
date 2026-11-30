@@ -10,9 +10,10 @@ use eframe::egui::{
 };
 
 use super::{
-    Columns, NameLook, git_reserve, name_color, paint_git_letter, FOLDER_LINE, ROW_H, RowEnv, RowPaint, background_drop, background_menu, chevron,
-    drag_autoscroll, drop_hover, empty_state, paint_cell, paint_name, paint_row, paint_tile,
-    record_folder, row_interactions, rubber_band, scroll_area, sort_arrow,
+    Columns, FOLDER_LINE, NameLook, ROW_H, RowEnv, RowPaint, background_drop, background_menu,
+    chevron, drag_autoscroll, drop_hover, empty_state, git_reserve, name_color, paint_cell,
+    paint_git_letter, paint_name, paint_row, paint_tile, record_folder, row_interactions,
+    rubber_band, scroll_area, sort_arrow,
 };
 
 impl App {
@@ -72,17 +73,19 @@ impl App {
                                     .file_name()
                                     .map(|s| s.to_string_lossy())
                                     .unwrap_or_else(|| "/".into());
-                                ui.painter().with_clip_rect(header.shrink(6.0)).text(
-                                    header.left_center() + vec2(8.0, 0.0),
-                                    Align2::LEFT_CENTER,
-                                    name,
-                                    FontId::proportional(BODY),
-                                    if active && pane_active {
-                                        pal().accent
-                                    } else {
-                                        pal().dim
-                                    },
-                                );
+                                ui.painter()
+                                    .with_clip_rect(header.shrink(6.0).intersect(ui.clip_rect()))
+                                    .text(
+                                        header.left_center() + vec2(8.0, 0.0),
+                                        Align2::LEFT_CENTER,
+                                        name,
+                                        FontId::proportional(BODY),
+                                        if active && pane_active {
+                                            pal().accent
+                                        } else {
+                                            pal().dim
+                                        },
+                                    );
                                 response.on_hover_text(path.display().to_string());
                                 let pointer = ui.input(|i| i.pointer.interact_pos());
                                 if pointer.is_some_and(|pos| full.contains(pos))
@@ -97,7 +100,8 @@ impl App {
                                 // Virtualized row geometry and keyboard scrolling use the same stride.
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let query = directory.query();
-                                let git = directory.git.clone().filter(|_| directory.search.is_none());
+                                let git =
+                                    directory.git.clone().filter(|_| directory.search.is_none());
                                 let modifiers = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
                                 let mut over_item = false;
                                 // Column positions can change when ancestors are prepended. The
@@ -158,17 +162,25 @@ impl App {
                                                 &e.path,
                                                 util::category(&e.ext, e.is_dir),
                                             );
-                                            let mark = git.as_deref().and_then(|g| g.get(&e.path).copied());
+                                            let mark = git
+                                                .as_deref()
+                                                .and_then(|g| g.get(&e.path).copied());
                                             let mut clip = rect.shrink2(vec2(30.0, 0.0));
                                             clip.max.x -= git_reserve(mark);
-                                            let painter = ui.painter().with_clip_rect(clip);
+                                            let painter = ui
+                                                .painter()
+                                                .with_clip_rect(clip.intersect(ui.clip_rect()));
                                             let name_rect = paint_name(
                                                 &painter,
                                                 rect.left_center() + vec2(30.0, 0.0),
                                                 &e.name,
                                                 &query,
                                                 FontId::proportional(BODY),
-                                                if faded { pal().dim } else { name_color(e, mark) },
+                                                if faded {
+                                                    pal().dim
+                                                } else {
+                                                    name_color(e, mark)
+                                                },
                                             );
                                             paint_git_letter(
                                                 ui.painter(),
@@ -235,13 +247,15 @@ impl App {
                                             "No matches"
                                         },
                                     );
-                                    ui.painter().with_clip_rect(inner).text(
-                                        inner.left_top() + vec2(8.0, 16.0),
-                                        Align2::LEFT_TOP,
-                                        message,
-                                        FontId::proportional(12.0),
-                                        pal().dim,
-                                    );
+                                    ui.painter()
+                                        .with_clip_rect(inner.intersect(ui.clip_rect()))
+                                        .text(
+                                            inner.left_top() + vec2(8.0, 16.0),
+                                            Align2::LEFT_TOP,
+                                            message,
+                                            FontId::proportional(12.0),
+                                            pal().dim,
+                                        );
                                 }
                                 background_drop(
                                     ui,

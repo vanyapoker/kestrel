@@ -246,6 +246,32 @@ pub fn is_code_ext(ext: &str) -> bool {
     )
 }
 
+/// `file://` URI for an absolute path, percent-encoding non-unreserved bytes.
+pub fn file_uri(path: &std::path::Path) -> String {
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = String::with_capacity(7 + bytes.len());
+    out.push_str("file://");
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Resolves an XDG base directory (`env_var`, e.g. `XDG_CONFIG_HOME`) if absolute,
+/// falling back to `$HOME/<fallback>` (e.g. `.config`).
+pub fn xdg_dir(env_var: &str, fallback: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(env_var)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(fallback)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

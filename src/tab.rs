@@ -425,6 +425,7 @@ impl Tab {
             viewport_h,
             grid_cols,
             disk,
+            git,
             reload_at
         );
     }

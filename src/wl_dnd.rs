@@ -29,10 +29,10 @@ use wayland_client::protocol::{
     wl_pointer, wl_pointer::WlPointer, wl_registry::WlRegistry, wl_seat::WlSeat, wl_shm,
     wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
 use wayland_protocols::xdg::foreign::zv2::client::{
     zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2,
 };
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
 
 const URI_LIST: &str = "text/uri-list";
 
@@ -242,9 +242,92 @@ struct SourceData {
 
 struct Icon {
     surface: WlSurface,
-    _buffer: WlBuffer,
-    _pool: WlShmPool,
+    buffer: WlBuffer,
+    pool: WlShmPool,
     _fd: OwnedFd,
+}
+
+impl Icon {
+    fn replace_buffer(&mut self, buffer: WlBuffer, pool: WlShmPool, fd: OwnedFd) {
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        self.surface.commit();
+        let old_buf = std::mem::replace(&mut self.buffer, buffer);
+        let old_pool = std::mem::replace(&mut self.pool, pool);
+        old_buf.destroy();
+        old_pool.destroy();
+        self._fd = fd;
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+        self.surface.destroy();
+    }
+}
+
+enum DispatchTask {
+    UpdateDragIcon {
+        data: std::sync::Weak<SourceData>,
+        image: ColorImage,
+    },
+    DropPrimaryDone {
+        id: u64,
+        result: std::io::Result<Vec<u8>>,
+    },
+    DropNameDone {
+        id: u64,
+        mime: &'static str,
+        bytes: Option<Vec<u8>>,
+    },
+    DropPngFallbackDone {
+        id: u64,
+        png: Option<Vec<u8>>,
+    },
+}
+
+struct PendingDrop {
+    offer: WlDataOffer,
+    mime: &'static str,
+    mimes: Vec<String>,
+    pos: Pos2,
+    own: bool,
+    bytes: Vec<u8>,
+    source_name: Option<String>,
+    remaining_name_mimes: Vec<&'static str>,
+}
+
+const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+fn wake_pipe(fd: &OwnedFd) {
+    // SAFETY: writes one byte from a live stack buffer to our own open non-blocking pipe fd.
+    let _ = unsafe {
+        libc::write(
+            std::os::fd::AsRawFd::as_raw_fd(fd),
+            [1u8].as_ptr().cast(),
+            1,
+        )
+    };
+}
+
+fn drain_pipe(fd: &OwnedFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: reads into a live stack buffer from our own non-blocking pipe fd.
+        let n = unsafe {
+            libc::read(
+                std::os::fd::AsRawFd::as_raw_fd(fd),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -333,6 +416,8 @@ pub struct WlDnd {
     shared: Arc<Mutex<Shared>>,
     manager: WlDataDeviceManager,
     device: WlDataDevice,
+    pointer: WlPointer,
+    keyboard: WlKeyboard,
     surface: WlSurface,
     compositor: WlCompositor,
     shm: WlShm,
@@ -341,6 +426,9 @@ pub struct WlDnd {
     /// Keeps the parent link alive for the window lifetime.
     imported: Option<ZxdgImportedV2>,
     rx: Receiver<DndEvent>,
+    task_tx: Sender<DispatchTask>,
+    /// Writing to this wakes `dispatch_loop` to process `task_tx`.
+    cmd_tx: Arc<OwnedFd>,
     /// Writing to this stops the dispatch thread.
     wake_tx: OwnedFd,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -352,24 +440,35 @@ impl Drop for WlDnd {
     fn drop(&mut self) {
         // The output plugin must release its proxies before winit frees the display.
         self.ctx.plugin::<ClipboardOutput>().lock().writer = None;
-        // SAFETY: writes one byte from a live buffer to our own open pipe fd.
-        let _ = unsafe {
-            libc::write(
-                std::os::fd::AsRawFd::as_raw_fd(&self.wake_tx),
-                [1u8].as_ptr().cast(),
-                1,
-            )
-        };
+        wake_pipe(&self.wake_tx);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        if let Some(imported) = self.imported.take() {
+            imported.destroy();
+        }
+        self.pointer.release();
+        self.keyboard.release();
+        self.device.release();
+        let _ = self.conn.flush();
     }
 }
 
 /// Dispatches our event queue until `wake` becomes readable or the connection fails.
-fn dispatch_loop(mut queue: wayland_client::EventQueue<State>, mut state: State, wake: OwnedFd) {
+fn dispatch_loop(
+    mut queue: wayland_client::EventQueue<State>,
+    mut state: State,
+    wake: OwnedFd,
+    cmd_rx: OwnedFd,
+    task_rx: Receiver<DispatchTask>,
+) {
     use std::os::fd::AsRawFd;
+    let qh = queue.handle();
     loop {
+        drain_pipe(&cmd_rx);
+        while let Ok(task) = task_rx.try_recv() {
+            state.handle_task(task, &qh);
+        }
         if queue.dispatch_pending(&mut state).is_err() || queue.flush().is_err() {
             break;
         }
@@ -387,16 +486,28 @@ fn dispatch_loop(mut queue: wayland_client::EventQueue<State>, mut state: State,
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: cmd_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        // SAFETY: `fds` is a valid array of two `pollfd`s.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        // SAFETY: `fds` is a valid array of three `pollfd`s.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) } < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
         if fds[1].revents != 0 {
+            drop(guard);
+            state.cleanup_offers();
+            let _ = queue.flush();
             return; // WlDnd dropped; the display is still alive, so normal cleanup is safe.
+        }
+        if fds[2].revents != 0 {
+            drop(guard);
+            continue;
         }
         match guard.read() {
             Ok(_) => {}
@@ -436,25 +547,35 @@ impl WlDnd {
         let surface_id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }
             .map_err(|e| e.to_string())?;
         let surface = WlSurface::from_id(&conn, surface_id).map_err(|e| e.to_string())?;
-        let _pointer = seat.get_pointer(&qh, ());
-        let _keyboard = seat.get_keyboard(&qh, ());
+        let pointer = seat.get_pointer(&qh, ());
+        let keyboard = seat.get_keyboard(&qh, ());
         let device = manager.get_data_device(&seat, &qh, ());
 
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = channel();
+        let (task_tx, task_rx) = channel();
+        let (wake_rx, wake_tx) =
+            pipe(libc::O_CLOEXEC | libc::O_NONBLOCK).map_err(|e| e.to_string())?;
+        let (cmd_rx, cmd_tx) =
+            pipe(libc::O_CLOEXEC | libc::O_NONBLOCK).map_err(|e| e.to_string())?;
+        let cmd_tx = Arc::new(cmd_tx);
         let state = State {
             our_surface: surface.id(),
+            conn: conn.clone(),
+            shm: shm.clone(),
             shared: shared.clone(),
             tx,
+            task_tx: task_tx.clone(),
+            cmd_tx: cmd_tx.clone(),
             ctx: ctx.clone(),
             offer: None,
             pos: Pos2::ZERO,
+            next_drop_id: 1,
+            pending_drops: std::collections::HashMap::new(),
         };
-        let (wake_rx, wake_tx) =
-            pipe(libc::O_CLOEXEC | libc::O_NONBLOCK).map_err(|e| e.to_string())?;
         let thread = std::thread::Builder::new()
             .name("wayland-dnd".into())
-            .spawn(move || dispatch_loop(queue, state, wake_rx))
+            .spawn(move || dispatch_loop(queue, state, wake_rx, cmd_rx, task_rx))
             .map_err(|e| e.to_string())?;
         conn.flush().map_err(|e| e.to_string())?;
         let wl = Self {
@@ -464,12 +585,16 @@ impl WlDnd {
             shared,
             manager,
             device,
+            pointer,
+            keyboard,
             surface,
             compositor,
             shm,
             importer,
             imported: None,
             rx,
+            task_tx,
+            cmd_tx,
             wake_tx,
             thread: Some(thread),
         };
@@ -485,6 +610,9 @@ impl WlDnd {
         let Some(importer) = &self.importer else {
             return;
         };
+        if let Some(old) = self.imported.take() {
+            old.destroy();
+        }
         let imported = importer.import_toplevel(handle.to_owned(), &self.qh, ());
         imported.set_parent_of(&self.surface);
         self.imported = Some(imported);
@@ -541,31 +669,29 @@ impl WlDnd {
         drop(shared);
         let _ = self.conn.flush();
 
-        // Swap in a real thumbnail for images once it's rendered.
+        // Swap in a real thumbnail for images once it's rendered. Keep all Wayland proxy
+        // calls on the joined dispatch thread so closing the window can't UAF `wl_display`.
         let renderer = paths.first().and_then(|p| {
             let ext = p.extension()?.to_string_lossy().to_lowercase();
             crate::thumbs::renderer_for(&ext).filter(|_| paths.len() == 1)
         });
         if let Some(r) = renderer {
-            let (path, conn) = (paths[0].clone(), self.conn.clone());
-            let (shm, qh, data) = (self.shm.clone(), self.qh.clone(), data.clone());
+            let path = paths[0].clone();
+            let weak = Arc::downgrade(&data);
+            let task_tx = self.task_tx.clone();
+            let cmd_tx = self.cmd_tx.clone();
             std::thread::spawn(move || {
                 let Ok(rendered) = crate::thumbs::render(&path, r, 96) else {
                     return;
                 };
-                let mut slot = data.icon.lock().expect("lock poisoned");
-                let Some(icon) = slot.as_mut() else { return }; // drag already over
-                if let Some((buffer, pool, fd)) = shm_buffer(&shm, &qh, &rendered.image) {
-                    icon.surface.attach(Some(&buffer), 0, 0);
-                    icon.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-                    icon.surface.commit();
-                    *icon = Icon {
-                        surface: icon.surface.clone(),
-                        _buffer: buffer,
-                        _pool: pool,
-                        _fd: fd,
-                    };
-                    let _ = conn.flush();
+                if task_tx
+                    .send(DispatchTask::UpdateDragIcon {
+                        data: weak,
+                        image: rendered.image,
+                    })
+                    .is_ok()
+                {
+                    wake_pipe(&cmd_tx);
                 }
             });
         }
@@ -704,8 +830,8 @@ impl WlDnd {
         surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         Some(Icon {
             surface,
-            _buffer: buffer,
-            _pool: pool,
+            buffer,
+            pool,
             _fd: fd,
         })
     }
@@ -747,7 +873,13 @@ fn receive(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Option<String>
 }
 
 fn receive_bytes(conn: &Connection, offer: &WlDataOffer, mime: &str) -> Option<Vec<u8>> {
-    receive_bytes_with_timeout(conn, offer, mime, std::time::Duration::from_secs(1))
+    receive_bytes_with_timeout(
+        conn,
+        offer,
+        mime,
+        std::time::Duration::from_secs(1),
+        MAX_TEXT_BYTES,
+    )
 }
 
 fn receive_bytes_with_timeout(
@@ -755,11 +887,21 @@ fn receive_bytes_with_timeout(
     offer: &WlDataOffer,
     mime: &str,
     timeout: std::time::Duration,
+    max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let (read, write) = pipe(libc::O_CLOEXEC).ok()?;
     offer.receive(mime.into(), write.as_fd());
     drop(write);
     conn.flush().ok()?;
+    read_pipe_bounded(read, timeout, max_bytes).ok()
+}
+
+/// Reads from a Wayland data pipe with a deadline, byte cap, and `EINTR` retry.
+fn read_pipe_bounded(
+    read: OwnedFd,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::from(read);
     let mut out = Vec::new();
     let deadline = std::time::Instant::now() + timeout;
@@ -767,23 +909,97 @@ fn receive_bytes_with_timeout(
     loop {
         let left = deadline
             .saturating_duration_since(std::time::Instant::now())
-            .as_millis() as i32;
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        if left == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for data",
+            ));
+        }
         let mut pfd = libc::pollfd {
             fd: std::os::fd::AsRawFd::as_raw_fd(&file),
             events: libc::POLLIN,
             revents: 0,
         };
         // SAFETY: `pfd` is a valid `pollfd`.
-        if left == 0 || unsafe { libc::poll(&mut pfd, 1, left) } <= 0 {
-            return None;
+        let rc = unsafe { libc::poll(&mut pfd, 1, left) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for data",
+            ));
         }
         match file.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(_) => return None,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::FileTooLarge,
+                        "dropped data exceeds size limit",
+                    ));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
-    Some(out)
+    Ok(out)
+}
+
+/// Writes `bytes` to a Wayland data pipe with a timeout so a non-reading peer can't leak a thread.
+fn write_pipe_with_timeout(fd: OwnedFd, bytes: &[u8], timeout: std::time::Duration) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `fd` is an open file descriptor owned by us.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let mut file = std::fs::File::from(fd);
+    let deadline = std::time::Instant::now() + timeout;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let left = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        if left == 0 {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, left) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
+        match file.write(&bytes[pos..]) {
+            Ok(0) => break,
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 /// Copies an image into a shared-memory buffer (ARGB8888, premultiplied).
@@ -793,16 +1009,22 @@ fn shm_buffer(
     img: &ColorImage,
 ) -> Option<(WlBuffer, WlShmPool, OwnedFd)> {
     let [w, h] = img.size;
-    let stride = w * 4;
-    let size = stride * h;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = w.checked_mul(4)?;
+    let size = stride.checked_mul(h)?;
+    let w_i32 = i32::try_from(w).ok()?;
+    let h_i32 = i32::try_from(h).ok()?;
+    let stride_i32 = i32::try_from(stride).ok()?;
+    let size_i32 = i32::try_from(size).ok()?;
     // SAFETY: the name is a NUL-terminated C string literal.
     let fd = unsafe { libc::memfd_create(c"kestrel-drag-icon".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return None;
     }
     // SAFETY: `memfd_create` succeeded, so `fd` is open and exclusively ours.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut file = std::fs::File::from(fd.try_clone().ok()?);
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
     let mut bytes = Vec::with_capacity(size);
     for px in &img.pixels {
         // Color32 is premultiplied RGBA; Wayland wants little-endian ARGB, i.e. BGRA bytes.
@@ -810,17 +1032,17 @@ fn shm_buffer(
         bytes.extend_from_slice(&[b, g, r, a]);
     }
     file.write_all(&bytes).ok()?;
-    let pool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
+    let pool = shm.create_pool(file.as_fd(), size_i32, qh, ());
     let buffer = pool.create_buffer(
         0,
-        w as i32,
-        h as i32,
-        stride as i32,
+        w_i32,
+        h_i32,
+        stride_i32,
         wl_shm::Format::Argb8888,
         qh,
         (),
     );
-    Some((buffer, pool, fd))
+    Some((buffer, pool, OwnedFd::from(file)))
 }
 
 /// A simple file/folder pictogram with a count badge, drawn without a renderer.
@@ -878,50 +1100,236 @@ fn fill_circle(img: &mut ColorImage, cx: f32, cy: f32, r: f32, c: egui::Color32)
 }
 
 pub fn file_uri(p: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let mut s = String::from("file://");
-    for &b in p.as_os_str().as_bytes() {
-        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
-            s.push(b as char);
-        } else {
-            s.push_str(&format!("%{b:02X}"));
-        }
-    }
-    s
+    crate::util::file_uri(p)
 }
 
 fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| l.strip_prefix("file://"))
-        // file://host/path: drop an optional host part.
-        .map(|rest| {
+        // `file:///path` or `file://host/path`: drop an optional host part, require a leading `/`.
+        .filter_map(|rest| {
             if rest.starts_with('/') {
-                rest
+                Some(rest)
             } else {
-                rest.find('/').map_or(rest, |i| &rest[i..])
+                rest.find('/').map(|i| &rest[i..])
             }
         })
-        .map(|p| PathBuf::from(crate::fsops::percent_decode(p)))
+        .map(|p| PathBuf::from(std::ffi::OsString::from_vec(percent_decode_bytes(p))))
         .collect()
+}
+
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
 }
 
 // ---------------------------------------------------------------- event handling
 
 struct State {
     our_surface: ObjectId,
+    conn: Connection,
+    shm: WlShm,
     shared: Arc<Mutex<Shared>>,
     tx: Sender<DndEvent>,
+    task_tx: Sender<DispatchTask>,
+    cmd_tx: Arc<OwnedFd>,
     ctx: egui::Context,
     offer: Option<(WlDataOffer, &'static str)>,
     pos: Pos2,
+    next_drop_id: u64,
+    pending_drops: std::collections::HashMap<u64, PendingDrop>,
 }
 
 impl State {
     fn emit(&self, ev: DndEvent) {
         let _ = self.tx.send(ev);
         self.ctx.request_repaint();
+    }
+
+    fn cleanup_offers(&mut self) {
+        if let Some((offer, _)) = self.offer.take() {
+            offer.destroy();
+        }
+        for (_, drop) in self.pending_drops.drain() {
+            drop.offer.destroy();
+        }
+        if let Some(sel) = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .selection
+            .take()
+        {
+            sel.destroy();
+        }
+    }
+
+    fn handle_task(&mut self, task: DispatchTask, qh: &QueueHandle<State>) {
+        match task {
+            DispatchTask::UpdateDragIcon { data, image } => {
+                let Some(data) = data.upgrade() else { return };
+                let mut slot = data.icon.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(icon) = slot.as_mut() else { return };
+                if let Some((buffer, pool, fd)) = shm_buffer(&self.shm, qh, &image) {
+                    icon.replace_buffer(buffer, pool, fd);
+                    let _ = self.conn.flush();
+                }
+            }
+            DispatchTask::DropPrimaryDone { id, result } => {
+                let Some(mut pending) = self.pending_drops.remove(&id) else {
+                    return;
+                };
+                match result {
+                    Err(e) => {
+                        pending.offer.finish();
+                        pending.offer.destroy();
+                        let _ = self.conn.flush();
+                        self.emit(DndEvent::Error(format!(
+                            "Could not receive dropped image or files: {e}"
+                        )));
+                    }
+                    Ok(bytes) if bytes.is_empty() => {
+                        pending.offer.finish();
+                        pending.offer.destroy();
+                        let _ = self.conn.flush();
+                        self.emit(DndEvent::Error("The source sent no image or files".into()));
+                    }
+                    Ok(bytes) => {
+                        pending.bytes = bytes;
+                        if image_name(pending.mime).is_some() {
+                            pending.remaining_name_mimes = IMAGE_NAME_MIMES
+                                .into_iter()
+                                .filter(|m| pending.mimes.iter().any(|offered| offered == m))
+                                .collect();
+                        }
+                        self.advance_drop(id, pending);
+                    }
+                }
+            }
+            DispatchTask::DropNameDone { id, mime, bytes } => {
+                let Some(mut pending) = self.pending_drops.remove(&id) else {
+                    return;
+                };
+                if let Some(metadata) = bytes
+                    && let Some(name) = source_image_name(mime, &metadata, pending.mime)
+                {
+                    pending.source_name = Some(name);
+                    pending.remaining_name_mimes.clear();
+                }
+                self.advance_drop(id, pending);
+            }
+            DispatchTask::DropPngFallbackDone { id, png } => {
+                let Some(mut pending) = self.pending_drops.remove(&id) else {
+                    return;
+                };
+                if let Some(png) = png
+                    && let Some(color_jpeg) = color_jpeg_fallback(&png)
+                {
+                    pending.bytes = color_jpeg;
+                }
+                self.finish_drop(pending);
+            }
+        }
+    }
+
+    fn advance_drop(&mut self, id: u64, mut pending: PendingDrop) {
+        if !pending.remaining_name_mimes.is_empty() {
+            let name_mime = pending.remaining_name_mimes.remove(0);
+            if let Ok((read, write)) = pipe(libc::O_CLOEXEC) {
+                pending.offer.receive(name_mime.into(), write.as_fd());
+                drop(write);
+                let _ = self.conn.flush();
+                let task_tx = self.task_tx.clone();
+                let cmd_tx = self.cmd_tx.clone();
+                self.pending_drops.insert(id, pending);
+                std::thread::spawn(move || {
+                    let bytes =
+                        read_pipe_bounded(read, std::time::Duration::from_secs(1), MAX_TEXT_BYTES)
+                            .ok();
+                    if task_tx
+                        .send(DispatchTask::DropNameDone {
+                            id,
+                            mime: name_mime,
+                            bytes,
+                        })
+                        .is_ok()
+                    {
+                        wake_pipe(&cmd_tx);
+                    }
+                });
+                return;
+            }
+        }
+        if matches!(pending.mime, "image/jpeg" | "image/jpg")
+            && pending.mimes.iter().any(|m| m == "image/png")
+            && is_grayscale_image(&pending.bytes)
+            && let Ok((read, write)) = pipe(libc::O_CLOEXEC)
+        {
+            pending.offer.receive("image/png".into(), write.as_fd());
+            drop(write);
+            let _ = self.conn.flush();
+            let task_tx = self.task_tx.clone();
+            let cmd_tx = self.cmd_tx.clone();
+            self.pending_drops.insert(id, pending);
+            std::thread::spawn(move || {
+                let png =
+                    read_pipe_bounded(read, std::time::Duration::from_secs(10), MAX_IMAGE_BYTES)
+                        .ok();
+                if task_tx
+                    .send(DispatchTask::DropPngFallbackDone { id, png })
+                    .is_ok()
+                {
+                    wake_pipe(&cmd_tx);
+                }
+            });
+            return;
+        }
+        self.finish_drop(pending);
+    }
+
+    fn finish_drop(&self, pending: PendingDrop) {
+        pending.offer.finish();
+        pending.offer.destroy();
+        let _ = self.conn.flush();
+        let event = match image_name(pending.mime) {
+            Some(name) => DndEvent::Image {
+                name: pending.source_name.unwrap_or_else(|| name.into()),
+                bytes: pending.bytes,
+                pos: pending.pos,
+            },
+            None => {
+                let paths = parse_uri_list(&String::from_utf8_lossy(&pending.bytes));
+                if paths.is_empty() {
+                    DndEvent::Error("The drop contains no local files or image data".into())
+                } else {
+                    DndEvent::Drop {
+                        paths,
+                        pos: pending.pos,
+                        own: pending.own,
+                    }
+                }
+            }
+        };
+        self.emit(event);
     }
 }
 
@@ -1022,9 +1430,14 @@ impl Dispatch<WlDataSource, Arc<SourceData>> for State {
                     GNOME_FILES => data.gnome.clone(),
                     _ => data.plain.clone(),
                 };
-                // A pipe holds ~64 KiB; write off-thread so a slow reader can't stall dispatch.
+                // A pipe holds ~64 KiB; write off-thread with a timeout so a slow/stalled reader
+                // can't stall dispatch or leak a thread forever.
                 std::thread::spawn(move || {
-                    let _ = std::fs::File::from(fd).write_all(bytes.as_bytes());
+                    write_pipe_with_timeout(
+                        fd,
+                        bytes.as_bytes(),
+                        std::time::Duration::from_secs(5),
+                    );
                 });
             }
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
@@ -1075,6 +1488,9 @@ impl Dispatch<WlDataDevice, ()> for State {
                     old.destroy();
                 }
                 if surface.id() != state.our_surface {
+                    if let Some(offer) = id {
+                        offer.destroy();
+                    }
                     return;
                 }
                 let Some(offer) = id else { return };
@@ -1126,73 +1542,46 @@ impl Dispatch<WlDataDevice, ()> for State {
                 offer.receive(mime.into(), write.as_fd());
                 drop(write); // libwayland dup'd it when marshalling
                 let _ = conn.flush();
-                let (tx, ctx, conn, pos) =
-                    (state.tx.clone(), state.ctx.clone(), conn.clone(), state.pos);
-                let own = state.shared.lock().expect("lock poisoned").dragging_out;
+                let mimes = offer
+                    .data::<OfferData>()
+                    .map(|d| d.mimes.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                    .unwrap_or_default();
+                let own = state
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .dragging_out;
+                let id = state.next_drop_id;
+                state.next_drop_id += 1;
+                state.pending_drops.insert(
+                    id,
+                    PendingDrop {
+                        offer,
+                        mime,
+                        mimes,
+                        pos: state.pos,
+                        own,
+                        bytes: Vec::new(),
+                        source_name: None,
+                        remaining_name_mimes: Vec::new(),
+                    },
+                );
+                let max_bytes = if image_name(mime).is_some() {
+                    MAX_IMAGE_BYTES
+                } else {
+                    MAX_TEXT_BYTES
+                };
+                let task_tx = state.task_tx.clone();
+                let cmd_tx = state.cmd_tx.clone();
                 std::thread::spawn(move || {
-                    let mut bytes = Vec::new();
-                    let result = std::fs::File::from(read).read_to_end(&mut bytes);
-                    // Read optional naming metadata while the offer is still alive.
-                    let mimes = offer
-                        .data::<OfferData>()
-                        .map(|d| d.mimes.lock().expect("lock poisoned").clone())
-                        .unwrap_or_default();
-                    let source_name =
-                        if result.is_ok() && !bytes.is_empty() && image_name(mime).is_some() {
-                            IMAGE_NAME_MIMES
-                                .into_iter()
-                                .filter(|m| mimes.iter().any(|offered| offered == m))
-                                .find_map(|name_mime| {
-                                    let metadata = receive_bytes(&conn, &offer, name_mime)?;
-                                    source_image_name(name_mime, &metadata, mime)
-                                })
-                        } else {
-                            None
-                        };
-                    if result.is_ok()
-                        && matches!(mime, "image/jpeg" | "image/jpg")
-                        && mimes.iter().any(|m| m == "image/png")
-                        && is_grayscale_image(&bytes)
-                        && let Some(png) = receive_bytes_with_timeout(
-                            &conn,
-                            &offer,
-                            "image/png",
-                            std::time::Duration::from_secs(10),
-                        )
-                        && let Some(color_jpeg) = color_jpeg_fallback(&png)
+                    let result =
+                        read_pipe_bounded(read, std::time::Duration::from_secs(10), max_bytes);
+                    if task_tx
+                        .send(DispatchTask::DropPrimaryDone { id, result })
+                        .is_ok()
                     {
-                        bytes = color_jpeg;
+                        wake_pipe(&cmd_tx);
                     }
-                    offer.finish();
-                    offer.destroy();
-                    let _ = conn.flush();
-                    let event = match result {
-                        Err(e) => DndEvent::Error(format!(
-                            "Could not receive dropped image or files: {e}"
-                        )),
-                        Ok(_) if bytes.is_empty() => {
-                            DndEvent::Error("The source sent no image or files".into())
-                        }
-                        Ok(_) => match image_name(mime) {
-                            Some(name) => DndEvent::Image {
-                                name: source_name.unwrap_or_else(|| name.into()),
-                                bytes,
-                                pos,
-                            },
-                            None => {
-                                let paths = parse_uri_list(&String::from_utf8_lossy(&bytes));
-                                if paths.is_empty() {
-                                    DndEvent::Error(
-                                        "The drop contains no local files or image data".into(),
-                                    )
-                                } else {
-                                    DndEvent::Drop { paths, pos, own }
-                                }
-                            }
-                        },
-                    };
-                    let _ = tx.send(event);
-                    ctx.request_repaint();
                 });
             }
             _ => {}
